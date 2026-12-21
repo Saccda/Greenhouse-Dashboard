@@ -1,13 +1,14 @@
 "use client";
 import { useState, useEffect } from "react";
 import useSWR from "swr";
-import { Bell, Filter, RefreshCw, Download, Thermometer, Droplets, Droplet, Timer } from "lucide-react";
+import { Bell, Filter, RefreshCw, Download, Thermometer, Droplets, Droplet, Lock, WifiOff, Flame } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { clsx } from "clsx";
 import { format, parseISO } from "date-fns";
 
 import { API_BASE, swrFetcher } from "@/lib/api";
 import KPICard from "@/components/ui/KPICard";
+import MultiSelect from "@/components/ui/MultiSelect";
 import { useFarmSelection } from "@/hooks/useFarmSelection";
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -29,15 +30,24 @@ interface LogResponse   { logs: AlertRow[]; count: number }
 interface SummaryItem   { alert_type: string; event: string; count: number }
 interface DurationItem  { alert_type: string; avg_min: number; resolved_count: number }
 interface SummaryResponse { by_type: SummaryItem[]; avg_duration: DurationItem[] }
+interface SeverityCounts  { critical: number; warning: number }
+type Severity = "critical" | "warning" | "";
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 const TYPE_LABEL: Record<string, string> = {
-  temperature: "Temperature",
-  humidity:    "Humidity",
-  empty_tank:  "Empty Tank",
-  long_spray:  "Long Spray",
+  pump_lockout:      "Pump Lockout",
+  pump_guard_failed: "Pump Stop Failed",
+  not_spraying:      "Hot, Not Spraying",
+  empty_tank:        "Empty Tank",
+  long_spray:        "Long Spray",
+  temperature:       "Temperature",
+  humidity:          "Humidity",
+  offline:           "Offline",
 };
+
+/** Mirrors alert_log_service.CRITICAL_TYPES on the backend. */
+const CRITICAL_TYPES = new Set(["pump_lockout", "pump_guard_failed", "empty_tank", "not_spraying"]);
 
 const EVENT_STYLE: Record<string, string> = {
   alert:    "bg-red-500/15 text-[color:var(--danger-ink)] border-red-500/30",
@@ -46,16 +56,26 @@ const EVENT_STYLE: Record<string, string> = {
 };
 
 const TYPE_STYLE: Record<string, string> = {
-  temperature: "text-orange-800",
-  humidity:    "text-blue-800",
-  empty_tank:  "text-[color:var(--danger-ink)]",
-  long_spray:  "text-[color:var(--warn-ink)]",
+  temperature:       "text-orange-800",
+  humidity:          "text-blue-800",
+  empty_tank:        "text-[color:var(--danger-ink)]",
+  long_spray:        "text-[color:var(--warn-ink)]",
+  not_spraying:      "text-[color:var(--danger-ink)]",
+  pump_lockout:      "text-[color:var(--danger-ink)]",
+  pump_guard_failed: "text-[color:var(--danger-ink)]",
 };
 
 function unitFor(type: string) {
-  if (type === "temperature") return "°C";
+  if (type === "temperature" || type === "not_spraying") return "°C";
   if (type === "humidity")    return "%";
   return " min";
+}
+
+/** A lockout reminder on day 5 carries ~7,000 minutes; nobody reads that. */
+function formatDuration(min: number) {
+  if (min >= 1440) return `${(min / 1440).toFixed(1)} days`;
+  if (min >= 120)  return `${(min / 60).toFixed(1)} h`;
+  return `${min.toFixed(1)} min`;
 }
 
 function Badge({ text, cls }: { text: string; cls: string }) {
@@ -69,17 +89,21 @@ function Badge({ text, cls }: { text: string; cls: string }) {
 // ── Summary cards ─────────────────────────────────────────────────────────
 
 const ALERT_ICONS: Record<string, LucideIcon> = {
-  temperature: Thermometer,
-  humidity:    Droplets,
-  empty_tank:  Droplet,
-  long_spray:  Timer,
+  pump_lockout: Lock,
+  not_spraying: Flame,
+  empty_tank:   Droplet,
+  temperature:  Thermometer,
+  humidity:     Droplets,
+  offline:      WifiOff,
 };
 
+/* Critical first, in the order a person should care: the pump held off, the
+   pump silent while hot, the pump running dry. The routine three follow. */
 function SummaryCards({ summary }: { summary: SummaryResponse | undefined }) {
-  const types = ["temperature", "humidity", "empty_tank", "long_spray"];
+  const types = ["pump_lockout", "not_spraying", "empty_tank", "temperature", "humidity", "offline"];
 
   if (!summary) return (
-    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
+    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-5">
       {types.map((t) => (
         <KPICard key={t} title={TYPE_LABEL[t]} value="—" icon={ALERT_ICONS[t]} isLoading />
       ))}
@@ -95,7 +119,7 @@ function SummaryCards({ summary }: { summary: SummaryResponse | undefined }) {
   summary.avg_duration.forEach(r => { avgMap[r.alert_type] = r.avg_min; });
 
   return (
-    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
+    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-5">
       {types.map((t) => (
         <KPICard
           key={t}
@@ -103,6 +127,7 @@ function SummaryCards({ summary }: { summary: SummaryResponse | undefined }) {
           value={alertCounts[t] ?? 0}
           icon={ALERT_ICONS[t]}
           subtitle={avgMap[t] != null ? `Avg ${avgMap[t].toFixed(0)} min active` : "Incidents (30 d)"}
+          status={CRITICAL_TYPES.has(t) && (alertCounts[t] ?? 0) > 0 ? "danger" : undefined}
         />
       ))}
     </div>
@@ -114,8 +139,31 @@ function SummaryCards({ summary }: { summary: SummaryResponse | undefined }) {
 export default function AlertLogPage() {
   const { farm, setFarm, farms } = useFarmSelection();
   const [days,      setDays]      = useState(7);
-  const [typeFilter, setTypeFilter] = useState("");
-  const [eventFilter, setEventFilter] = useState("");
+  // Several of each at once, e.g. Alert + Resolved to see each episode's
+  // start and end without its reminders. Empty means all.
+  const [typeFilter, setTypeFilter] = useState<string[]>([]);
+  const [eventFilter, setEventFilter] = useState<string[]>([]);
+  // Critical first: a pump lockout used to sit in this table between a
+  // hundred temperature reminders a day, and nobody saw it for a month.
+  const [severity, setSeverity] = useState<Severity>("critical");
+  // Repeat reminders of routine alerts add nothing the first row did not say.
+  // Critical reminders ("still locked, day 5") are never hidden server-side.
+  const [hideReminders, setHideReminders] = useState(true);
+
+  // Picking types is a more specific choice than a severity tab, and the two
+  // combined could silently show nothing (Critical AND Temperature). So types
+  // switch the tab to Everything, and a tab clears the types.
+  const chooseTypes = (next: string[]) => {
+    setTypeFilter(next);
+    if (next.length) setSeverity("");
+  };
+  const chooseSeverity = (next: Severity) => {
+    setSeverity(next);
+    setTypeFilter([]);
+  };
+  // Choosing events explicitly overrides "hide repeat reminders": ticking
+  // Reminder and getting none back would look broken.
+  const remindersHidden = hideReminders && eventFilter.length === 0;
 
   // Mark all current alerts as seen the moment this page mounts
   useEffect(() => {
@@ -123,8 +171,10 @@ export default function AlertLogPage() {
   }, []);
 
   const params = new URLSearchParams({ days: String(days), farm });
-  if (typeFilter)  params.set("type",  typeFilter);
-  if (eventFilter) params.set("event", eventFilter);
+  if (typeFilter.length)  params.set("type",  typeFilter.join(","));
+  if (eventFilter.length) params.set("event", eventFilter.join(","));
+  if (severity)    params.set("severity", severity);
+  if (remindersHidden) params.set("hide_reminders", "true");
 
   const { data, isLoading, mutate } = useSWR<LogResponse>(
     `/api/notifications/log?${params}`,
@@ -136,6 +186,12 @@ export default function AlertLogPage() {
     `/api/notifications/log/summary?days=30&farm=${farm}`,
     swrFetcher,
     { refreshInterval: 300_000 },
+  );
+
+  const { data: counts } = useSWR<SeverityCounts>(
+    `/api/notifications/log/severity-counts?days=${days}&farm=${farm}`,
+    swrFetcher,
+    { refreshInterval: 60_000 },
   );
 
   function handleExport() {
@@ -168,6 +224,54 @@ export default function AlertLogPage() {
 
         {/* 30-day summary */}
         <SummaryCards summary={summary} />
+
+        {/* Severity */}
+        <div className="flex flex-wrap items-center gap-2 mb-3">
+          {([
+            ["critical", "Critical", counts?.critical],
+            ["warning",  "Warnings", counts?.warning],
+            ["",         "Everything", counts ? counts.critical + counts.warning : undefined],
+          ] as [Severity, string, number | undefined][]).map(([value, label, n]) => (
+            <button
+              key={label}
+              onClick={() => chooseSeverity(value)}
+              className={clsx(
+                "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border transition-colors",
+                severity === value
+                  ? value === "critical"
+                    ? "bg-red-500/10 border-red-500/40 text-[color:var(--danger-ink)] font-semibold"
+                    : "bg-brand-green/15 border-brand-green/30 text-brand-green font-semibold"
+                  : "bg-surface-card border-surface-border text-slate-400 hover:text-slate-200",
+              )}
+            >
+              {label}
+              {n != null && (
+                <span className={clsx(
+                  "font-mono-num text-[11px]",
+                  value === "critical" && n > 0 ? "text-[color:var(--danger-ink)]" : "text-slate-500",
+                )}>
+                  {n}
+                </span>
+              )}
+            </button>
+          ))}
+          <label
+            className={clsx(
+              "flex items-center gap-1.5 ml-2 text-xs select-none",
+              eventFilter.length ? "text-slate-600 cursor-not-allowed" : "text-slate-400 cursor-pointer",
+            )}
+            title={eventFilter.length ? "Your event selection decides which events are shown" : undefined}
+          >
+            <input
+              type="checkbox"
+              checked={remindersHidden}
+              disabled={eventFilter.length > 0}
+              onChange={(e) => setHideReminders(e.target.checked)}
+              className="accent-brand-green"
+            />
+            Hide repeat reminders
+          </label>
+        </div>
 
         {/* Filters */}
         <div className="flex flex-wrap items-center gap-3 mb-4">
@@ -206,30 +310,29 @@ export default function AlertLogPage() {
             ))}
           </div>
 
-          {/* Type */}
-          <select
-            value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
-            className="bg-surface-card border border-surface-border text-slate-300 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:ring-1 focus:ring-brand-green/40"
-          >
-            <option value="">All types</option>
-            <option value="temperature">Temperature</option>
-            <option value="humidity">Humidity</option>
-            <option value="empty_tank">Empty Tank</option>
-            <option value="long_spray">Long Spray</option>
-          </select>
+          {/* Type — several at once, grouped like the severity tabs */}
+          <MultiSelect
+            options={Object.entries(TYPE_LABEL).map(([value, label]) => ({
+              value, label, group: CRITICAL_TYPES.has(value) ? "Critical" : "Warnings",
+            }))}
+            selected={typeFilter}
+            onChange={chooseTypes}
+            allLabel="All types"
+            noun="types"
+          />
 
-          {/* Event */}
-          <select
-            value={eventFilter}
-            onChange={(e) => setEventFilter(e.target.value)}
-            className="bg-surface-card border border-surface-border text-slate-300 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:ring-1 focus:ring-brand-green/40"
-          >
-            <option value="">All events</option>
-            <option value="alert">Alert (new)</option>
-            <option value="reminder">Reminder</option>
-            <option value="resolved">Resolved</option>
-          </select>
+          {/* Event — several at once, e.g. Alert + Resolved */}
+          <MultiSelect
+            options={[
+              { value: "alert",    label: "Alert (new)" },
+              { value: "reminder", label: "Reminder" },
+              { value: "resolved", label: "Resolved" },
+            ]}
+            selected={eventFilter}
+            onChange={setEventFilter}
+            allLabel="All events"
+            noun="events"
+          />
 
           {/* Export */}
           <button
@@ -252,8 +355,17 @@ export default function AlertLogPage() {
           ) : !data?.logs.length ? (
             <div className="flex flex-col items-center justify-center py-16 text-slate-600">
               <Bell size={32} className="mb-3 opacity-30" />
-              <p className="text-sm">No alerts in this period</p>
-              <p className="text-xs mt-1">Alerts will appear here when conditions are triggered</p>
+              {severity === "critical" ? (
+                <>
+                  <p className="text-sm">No critical events in this period</p>
+                  <p className="text-xs mt-1">The pump was never locked out, silent while hot, or running dry</p>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm">No alerts in this period</p>
+                  <p className="text-xs mt-1">Alerts will appear here when conditions are triggered</p>
+                </>
+              )}
             </div>
           ) : (
             <table className="w-full text-sm">
@@ -305,7 +417,7 @@ export default function AlertLogPage() {
                             ? `Approximate — excludes ${row.gap_minutes.toFixed(0)} min of connectivity gaps`
                             : "Exact duration"}
                         >
-                          {row.gap_minutes ? "~" : ""}{row.duration_min.toFixed(1)} min
+                          {row.gap_minutes ? "~" : ""}{formatDuration(row.duration_min)}
                         </span>
                       ) : (
                         <span className="text-slate-600">—</span>

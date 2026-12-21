@@ -13,6 +13,7 @@ import config
 from services import auth_service
 from services import pump_guard
 from services import setpoint_service
+from services import spray_switch
 
 router = APIRouter(tags=["setpoint"], dependencies=[Depends(auth_service.require_auth)])
 
@@ -68,7 +69,46 @@ async def send_setpoint(body: SetpointRequest, user: dict = Depends(auth_service
         )
 
     setpoint_service.save(body.farm, body.relay, body.low, body.high)
+    if body.relay == spray_switch.RELAY:
+        # Keep the spray switch's "normal" in step with what was typed here.
+        spray_switch.remember_normal(body.farm, body.low, body.high)
     return result
+
+
+class SpraySwitchRequest(BaseModel):
+    farm: str = Field(..., description="Farm ID: 'kampot' or 'kep'")
+    mode: str = Field(..., pattern="^(on|off|auto)$",
+                      description="'on' = spray now, 'off' = never spray, 'auto' = spray by the setpoint")
+
+
+@router.get("/api/spray-switch")
+def get_spray_switch(farm: str, user: dict = Depends(auth_service.require_auth)) -> dict:
+    """Whether spraying is ON (by hand), OFF, or AUTO (by the setpoint), and by whom."""
+    if not spray_switch.supported(farm):
+        raise HTTPException(status_code=400, detail=f"No spray switch for '{farm}'")
+    auth_service.require_farm_access(user, farm)
+    return {"farm": farm, "locked": pump_guard.state(farm) is not None, **spray_switch.state(farm)}
+
+
+@router.post("/api/spray-switch")
+def set_spray_switch(body: SpraySwitchRequest, user: dict = Depends(auth_service.require_write_access)) -> dict:
+    """
+    Switch spraying ON, OFF or AUTO in one click (services/spray_switch.py). A plain
+    def so FastAPI runs it in a threadpool: the send to Node-RED blocks.
+    """
+    if not spray_switch.supported(body.farm):
+        raise HTTPException(status_code=400, detail=f"No spray switch for '{body.farm}'")
+    auth_service.require_farm_access(user, body.farm)
+    try:
+        result = spray_switch.set_mode(body.farm, body.mode, user["username"])
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except httpx.ConnectError:
+        raise HTTPException(status_code=503,
+                            detail=f"Node-RED unreachable at {config.NODE_RED_URL} — nothing was changed")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not reach the controller: {e} — nothing was changed")
+    return {"farm": body.farm, "locked": False, **result}
 
 
 @router.get("/api/pump-lockout")

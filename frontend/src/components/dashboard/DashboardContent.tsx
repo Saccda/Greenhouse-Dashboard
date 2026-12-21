@@ -57,6 +57,8 @@ import SensorChart from "@/components/charts/SensorChart";
 import ChannelSummary from "@/components/dashboard/ChannelSummary";
 import SoilPanel from "@/components/dashboard/SoilPanel";
 import CampusSections from "@/components/dashboard/CampusSections";
+import PumpStatusLine from "@/components/dashboard/PumpStatusLine";
+import PumpLockoutBanner from "@/components/hmi/PumpLockoutBanner";
 import { TIME_RANGE_OPTIONS, type Farm, type TimeRange, type Aggregation, type WaterResponse } from "@/types";
 
 export default function DashboardContent() {
@@ -146,6 +148,15 @@ export default function DashboardContent() {
       )}
 
       <main className="flex-1 overflow-y-auto p-5 flex flex-col gap-5">
+
+        {/* ── Is it spraying? ─────────────────────────────────────────
+            First, because it is the one question this page could not
+            answer: "did not run · last 24 h" looked the same on day 1 and
+            day 34 of a pump that had stopped. The lockout banner used to
+            live only on Control, so a lockout could sit unseen for a month
+            by anyone who opened only this page. */}
+        <PumpStatusLine farm={farm} />
+        <PumpLockoutBanner farm={farm} />
 
         {/* ── Range ───────────────────────────────────────────────────── */}
         <section className="flex items-center gap-2 flex-wrap">

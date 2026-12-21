@@ -34,17 +34,23 @@ def _chat_ids() -> list[str]:
     return [cid.strip() for cid in raw.split(",") if cid.strip()]
 
 
-def send_message(text: str) -> bool:
+def send_message(text: str, chat_ids: list[str] | None = None) -> bool:
     """
     Send a Markdown-formatted message to all configured chat IDs.
     Returns True if every send succeeded, False if any failed.
+
+    chat_ids overrides the team chat, for messages meant for someone else
+    (a farm owner). None means the team chat from TELEGRAM_CHAT_ID.
     """
-    if not is_configured():
-        print("[Telegram] Not configured — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
+    if chat_ids is None:
+        if not is_configured():
+            print("[Telegram] Not configured — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
+            return False
+        chat_ids = _chat_ids()
+    elif not config.TELEGRAM_BOT_TOKEN or not chat_ids:
         return False
 
     token    = config.TELEGRAM_BOT_TOKEN
-    chat_ids = _chat_ids()
     all_ok   = True
 
     for chat_id in chat_ids:
@@ -66,3 +72,11 @@ def send_message(text: str) -> bool:
             all_ok = False
 
     return all_ok
+
+
+def send_farm(farm_id: str, text: str) -> bool:
+    """
+    Send a team message about one farm to that farm's own chat
+    (TELEGRAM_CHAT_<FARM>), or to the shared team chat if it has none.
+    """
+    return send_message(text, chat_ids=config.FARM_TEAM_CHAT_IDS.get(farm_id) or None)

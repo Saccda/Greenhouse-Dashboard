@@ -323,6 +323,108 @@ MAINTENANCE_START = os.getenv("MAINTENANCE_START", "16:00")
 MAINTENANCE_END   = os.getenv("MAINTENANCE_END",   "06:00")
 
 # ---------------------------------------------------------------------------
+# Reminder pacing
+#
+# A routine alert used to send a reminder on EVERY check cycle, every 5 min.
+# With the temperature warning at 30 °C that is most of every day: Kampot
+# logged up to 132 reminders in one day against a handful of real events, and
+# the one message that mattered (a pump lockout) went unread in the pile.
+#
+# So routine alerts remind at most once per this many minutes. Types not listed
+# keep reminding every cycle: a pump running long or dry is happening NOW and
+# is worth the noise.
+# ---------------------------------------------------------------------------
+_ROUTINE_REMINDER_MIN = int(os.getenv("REMINDER_EVERY_MIN", "60"))
+REMINDER_EVERY_MINUTES: dict[str, int] = {
+    "temperature":  _ROUTINE_REMINDER_MIN,
+    "humidity":     _ROUTINE_REMINDER_MIN,
+    "offline":      _ROUTINE_REMINDER_MIN,
+    "not_spraying": _ROUTINE_REMINDER_MIN,
+}
+
+# ---------------------------------------------------------------------------
+# "Hot but not spraying" watch
+#
+# Catches a farm that should be spraying and is not, WHATEVER the cause: a
+# lockout nobody released, a setpoint that did not land, a dead relay, a cut
+# wire. Kampot went more than 30 days without one spray in Nov–Dec 2026 while
+# peaking above 36 °C on 17 of those days, and nothing on the dashboard or in
+# Telegram said so.
+#
+# The line is the pump's own on-point (the high end of its spray band) plus a
+# margin, read from the last setpoint actually sent. When no setpoint has ever
+# been sent from the dashboard, fallback_above_c is used instead.
+#
+#   KAMPOT'S FALLBACK (36.5 °C) NEEDS CONFIRMING. It assumes the usual band of
+#   about 35.8 °C. If the real band is different, change this number or send
+#   the band once from the Control page.
+# ---------------------------------------------------------------------------
+SPRAY_WATCH: dict[str, dict] = {
+    "kampot": {
+        "relay":            3,
+        "margin_c":         0.5,
+        "fallback_above_c": float(os.getenv("SPRAY_WATCH_KAMPOT_C", "36.5")),
+        # Hot for this long with the pump never running → alert.
+        "minutes":          30,
+    },
+    # Kep is not commissioned; campus is the development rig with someone on
+    # hand. Add them here once their spray bands are confirmed.
+}
+
+# ---------------------------------------------------------------------------
+# Pump lockout reminders
+#
+# A lockout used to send one Telegram message and then nothing, ever. In
+# practice that meant up to a month of no spraying before anyone noticed. Now
+# it reminds once every morning while it is active, and after escalate_days it
+# also tells the farm owner.
+# ---------------------------------------------------------------------------
+LOCKOUT_REMINDER_HOUR = int(os.getenv("LOCKOUT_REMINDER_HOUR", "8"))    # local time
+LOCKOUT_ESCALATE_DAYS = int(os.getenv("LOCKOUT_ESCALATE_DAYS", "3"))
+
+# Farm owners' Telegram chat IDs, comma-separated, one env var per farm, e.g.
+#   TELEGRAM_OWNER_CHAT_KAMPOT=123456789
+# Empty means nobody beyond the team chat; the escalation then just says so.
+FARM_OWNER_CHAT_IDS: dict[str, list[str]] = {
+    farm: [c.strip() for c in os.getenv(f"TELEGRAM_OWNER_CHAT_{farm.upper()}", "").split(",") if c.strip()]
+    for farm in ("kampot", "kep", "campus")
+}
+
+# ---------------------------------------------------------------------------
+# Daily summary
+#
+# One Telegram message each morning with yesterday's spraying, peak
+# temperature, uptime, alerts and pump status. Each farm owner receives only
+# their own farm's part.
+# ---------------------------------------------------------------------------
+DAILY_DIGEST_ENABLED = os.getenv("DAILY_DIGEST_ENABLED", "true").lower() == "true"
+DAILY_DIGEST_HOUR    = int(os.getenv("DAILY_DIGEST_HOUR", "7"))           # local time
+
+# ---------------------------------------------------------------------------
+# One Telegram chat per farm, for the team.
+#
+# Every farm used to post into the single TELEGRAM_CHAT_ID, so a Kampot alert
+# sat between two campus ones and the farm was easy to misread. Set
+#   TELEGRAM_CHAT_KAMPOT=-100123...   (a group for Kampot only)
+# and everything about Kampot (alerts, lockouts, daily summary) goes there
+# instead. A farm without its own chat keeps using TELEGRAM_CHAT_ID.
+# ---------------------------------------------------------------------------
+FARM_TEAM_CHAT_IDS: dict[str, list[str]] = {
+    farm: [c.strip() for c in os.getenv(f"TELEGRAM_CHAT_{farm.upper()}", "").split(",") if c.strip()]
+    for farm in ("kampot", "kep", "campus")
+}
+
+# ---------------------------------------------------------------------------
+# Weekly message to farm owners, in Khmer.
+#
+# Sent on Monday morning about the seven days before, to FARM_OWNER_CHAT_IDS
+# only. It tells the owner how the week went and what THEY can do (refill the
+# tank). Problems the team handles (relay, setpoint, connection) stay out.
+# ---------------------------------------------------------------------------
+FARMER_WEEKLY_ENABLED = os.getenv("FARMER_WEEKLY_ENABLED", "true").lower() == "true"
+FARMER_WEEKLY_HOUR    = int(os.getenv("FARMER_WEEKLY_HOUR", "7"))         # local time, Mondays
+
+# ---------------------------------------------------------------------------
 # Flask
 # ---------------------------------------------------------------------------
 SECRET_KEY  = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-me")

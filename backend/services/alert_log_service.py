@@ -91,17 +91,29 @@ def log_alert(
         )
 
 
+#: Events that mean the farm is not being cooled, or a pump is being damaged.
+#: Everything else is a warning. Kept here so the API filter, the CSV export
+#: and the UI all agree on one list.
+CRITICAL_TYPES: tuple[str, ...] = ("pump_lockout", "pump_guard_failed", "empty_tank", "not_spraying")
+
+
 def get_logs(
     farm_id:    str | list[str] | None = None,
     alert_type: str | None = None,
     event:      str | None = None,
     days:       int        = 7,
     limit:      int        = 500,
+    severity:   str | None = None,    # "critical" | "warning" | None (all)
+    hide_reminders: bool   = False,
 ) -> list[dict]:
     """
     Return alert log rows as dicts, newest first.
     All filters are optional. farm_id accepts a single farm, a list of farms
     (e.g. restricting an unscoped query to a caller's allowed farms), or None.
+
+    hide_reminders drops repeat reminders of WARNING types only. A critical
+    reminder (a pump still locked out on day 5) is never hidden: that repeat
+    is the information.
     """
     clauses = [f"created_at >= datetime('now', '-{days} days')"]
     params:  list = []
@@ -115,12 +127,23 @@ def get_logs(
     elif farm_id:
         clauses.append("farm_id = ?")
         params.append(farm_id)
-    if alert_type:
-        clauses.append("alert_type = ?")
-        params.append(alert_type)
-    if event:
-        clauses.append("event = ?")
-        params.append(event)
+    # Both accept several values, comma-separated ("alert,resolved"), so the
+    # log can show an episode's start and end together without its reminders.
+    for column, raw in (("alert_type", alert_type), ("event", event)):
+        values = [v.strip() for v in (raw or "").split(",") if v.strip()]
+        if values:
+            clauses.append(f"{column} IN ({','.join('?' * len(values))})")
+            params.extend(values)
+    crit = f"alert_type IN ({','.join('?' * len(CRITICAL_TYPES))})"
+    if severity == "critical":
+        clauses.append(crit)
+        params.extend(CRITICAL_TYPES)
+    elif severity == "warning":
+        clauses.append(f"NOT {crit}")
+        params.extend(CRITICAL_TYPES)
+    if hide_reminders:
+        clauses.append(f"(event != 'reminder' OR {crit})")
+        params.extend(CRITICAL_TYPES)
 
     where = " AND ".join(clauses)
     params.append(limit)
@@ -174,3 +197,42 @@ def get_summary(days: int = 30, farm_ids: list[str] | None = None) -> dict:
         "by_type":     [dict(r) for r in by_type],
         "avg_duration": [dict(r) for r in avg_duration],
     }
+
+
+def count_alerts(farm_id: str, start_utc: str, end_utc: str) -> dict[str, int]:
+    """New alerts (not reminders or resolutions) per type in [start, end). UTC ISO bounds."""
+    with _conn() as con:
+        rows = con.execute(
+            """
+            SELECT alert_type, COUNT(*) AS n FROM alert_log
+            WHERE farm_id = ? AND event = 'alert' AND created_at >= ? AND created_at < ?
+            GROUP BY alert_type
+            """,
+            (farm_id, start_utc, end_utc),
+        ).fetchall()
+    return {r["alert_type"]: r["n"] for r in rows}
+
+
+def severity_counts(farm_id: str | list[str] | None, days: int) -> dict[str, int]:
+    """Row counts per severity for the alert-log tabs, reminders of warnings excluded."""
+    crit = f"alert_type IN ({','.join('?' * len(CRITICAL_TYPES))})"
+    clauses = [f"created_at >= datetime('now', '-{int(days)} days')",
+               f"(event != 'reminder' OR {crit})"]
+    params: list = list(CRITICAL_TYPES)
+    if isinstance(farm_id, list):
+        if farm_id:
+            clauses.append(f"farm_id IN ({','.join('?' * len(farm_id))})")
+            params.extend(farm_id)
+        else:
+            clauses.append("1=0")
+    elif farm_id:
+        clauses.append("farm_id = ?")
+        params.append(farm_id)
+    with _conn() as con:
+        row = con.execute(
+            f"""SELECT SUM(CASE WHEN {crit} THEN 1 ELSE 0 END) AS critical,
+                       SUM(CASE WHEN {crit} THEN 0 ELSE 1 END) AS warning
+                FROM alert_log WHERE {' AND '.join(clauses)}""",
+            [*CRITICAL_TYPES, *CRITICAL_TYPES, *params],
+        ).fetchone()
+    return {"critical": row["critical"] or 0, "warning": row["warning"] or 0}

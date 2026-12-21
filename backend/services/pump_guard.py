@@ -62,7 +62,7 @@ import httpx
 
 import config
 from services import alert_log_service as alert_log
-from services import setpoint_service, telegram_service
+from services import setpoint_service, spray_switch, telegram_service
 
 _PATH = os.path.join(os.path.dirname(__file__), "..", "data", "pump_guard.json")
 
@@ -184,6 +184,11 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
     # Record the setpoint we are replacing BEFORE replacing it, so release
     # restores what was actually there rather than the UI's defaults.
     previous = (setpoint_service.get(farm_id) or {}).get(str(relay))
+    # Spraying switched ON or OFF by hand is not a band to restore on release
+    # (restoring ON would restart the dry run the moment it is released);
+    # remember the farm's normal one instead (services/spray_switch.py).
+    if spray_switch.is_manual(previous):
+        previous = spray_switch.normal_band(farm_id)
 
     when = _now()
     # Only the first lockout may let itself go, and only if we know the band it
@@ -197,7 +202,7 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
         # Could not act. This is the dangerous case — the pump is running dry
         # and we have failed to stop it — so it is louder than the lockout
         # itself, and it does NOT latch, so the next cycle tries again.
-        telegram_service.send_message(
+        telegram_service.send_farm(farm_id,
             f"\U0001F6D1 *PUMP PROTECTION FAILED*\n"
             f"Farm: {_farm_name(farm_id)}\n"
             f"The pump has been running dry for *{active_minutes:.0f} min* and the "
@@ -245,8 +250,12 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
     else:
         tail = (f"\U0001F449 *Refill the tank, then release the lockout* on the "
                 f"Control page. It will not release on its own.")
+    # The alert checker sends the owner's Khmer "go and check the tank" message
+    # right after this; say so here, so the team waits for their answer.
+    if config.FARM_OWNER_CHAT_IDS.get(farm_id):
+        tail += "\nThe farm owner is being asked to go and check the tank."
 
-    telegram_service.send_message(
+    telegram_service.send_farm(farm_id,
         f"\U0001F512 *PUMP STOPPED AUTOMATICALLY*\n"
         f"Farm: {_farm_name(farm_id)}\n"
         f"The pump ran *{active_minutes:.0f} min* with no cooling, which means an "
@@ -296,7 +305,7 @@ def verify(farm_id: str, pump_running: bool) -> None:
     _write(data)
 
     if pump_running:
-        telegram_service.send_message(
+        telegram_service.send_farm(farm_id,
             f"\U0001F6D1 *PUMP STILL RUNNING AFTER LOCKOUT*\n"
             f"Farm: {_farm_name(farm_id)}\n"
             f"The setpoint was raised {elapsed:.0f} min ago and the pump has not "
@@ -406,7 +415,7 @@ def maybe_auto_release(farm_id: str, temp: float | None) -> None:
     data[farm_id] = rec
     _write(data)
 
-    telegram_service.send_message(
+    telegram_service.send_farm(farm_id,
         f"\U0001F513 *Pump lockout released automatically*\n"
         f"Farm: {_farm_name(farm_id)}\n"
         f"The greenhouse has been below {off_point} °C for {cool_for:.0f} min, so the "
@@ -424,6 +433,84 @@ def maybe_auto_release(farm_id: str, temp: float | None) -> None:
                  f"{previous['low']}–{previous['high']}. Next dry run is manual-only."),
     )
     print(f"[PumpGuard] {farm_id}: auto-released after {cool_for:.0f} min below {off_point} °C")
+
+
+# ── Not letting a lockout go quiet ──────────────────────────────────────────
+
+def remind_if_due(farm_id: str) -> bool:
+    """
+    Once each morning while a lockout is active, say so again.
+
+    The lockout used to announce itself once and then never again, and the
+    farm sat unsprayed for up to a month before anyone looked. One message a
+    day is enough to stay on somebody's screen without becoming the noise that
+    buried the first one.
+
+    The owner was already asked to check the tank when it happened (see
+    alert_checker / farmer_weekly.tell_owner_check_tank). After
+    LOCKOUT_ESCALATE_DAYS they are asked again, if their chat is configured.
+    The owner is the person standing near the tank.
+
+    Not sent on the day of the lockout itself: the lockout message is that
+    day's notice. Returns True when a reminder went out.
+    """
+    data  = _load()
+    rec   = _record(data, farm_id)
+    entry = rec["lockout"]
+    if not entry:
+        return False
+
+    now = _now()
+    if now.hour < config.LOCKOUT_REMINDER_HOUR:
+        return False
+    today = now.date().isoformat()
+    if entry.get("last_reminded_on") == today:
+        return False
+
+    locked_at = datetime.fromisoformat(entry["locked_at"]).astimezone(config.TIMEZONE)
+    days = (now.date() - locked_at.date()).days
+    if days < 1:
+        return False
+
+    owners = config.FARM_OWNER_CHAT_IDS.get(farm_id) or []
+    escalate = days >= config.LOCKOUT_ESCALATE_DAYS
+    restore = (f"{entry['previous']['low']}–{entry['previous']['high']} °C"
+               if entry.get("previous") else "the normal band")
+
+    text = (
+        f"\U0001F512 *PUMP STILL LOCKED — day {days}*\n"
+        f"Farm: {_farm_name(farm_id)}\n"
+        f"The spray pump has been held off since *{locked_at:%d %b %H:%M}* "
+        f"because the tank ran empty. *The greenhouse has not been sprayed since.*\n"
+        f"\U0001F449 Refill the tank, then release the lockout on the Control page "
+        f"(restores {restore})."
+    )
+    if escalate and not owners:
+        text += "\n⚠️ No farm owner chat is configured, so only this chat is being told."
+
+    telegram_service.send_farm(farm_id, text)
+    if escalate and owners:
+        # The owner gets their own message, in Khmer, with only the part they
+        # can act on: go and check the tank. Releasing the lockout is the team's job.
+        from services import farmer_weekly
+        telegram_service.send_message(
+            farmer_weekly.check_tank_message(farm_id, locked=True, days_locked=days),
+            chat_ids=owners)
+
+    entry["last_reminded_on"] = today
+    rec["lockout"] = entry
+    data[farm_id] = rec
+    _write(data)
+
+    alert_log.log_alert(
+        farm_id=farm_id, alert_type="pump_lockout", event="reminder",
+        duration_min=(now - locked_at).total_seconds() / 60,
+        message=(f"Pump still locked out, day {days}"
+                 + (" — farm owner notified" if escalate and owners else "")),
+    )
+    print(f"[PumpGuard] {farm_id}: lockout reminder, day {days}"
+          f"{' (owner notified)' if escalate and owners else ''}")
+    return True
 
 
 # ── Releasing by hand ───────────────────────────────────────────────────────
@@ -465,7 +552,7 @@ def release(farm_id: str, username: str) -> dict[str, Any]:
     data[farm_id] = rec
     _write(data)
 
-    telegram_service.send_message(
+    telegram_service.send_farm(farm_id,
         f"\U0001F513 *Pump lockout released*\n"
         f"Farm: {_farm_name(farm_id)}\n"
         f"Released by *{username}*. Setpoint restored to {restored}.\n"

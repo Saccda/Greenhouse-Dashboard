@@ -39,7 +39,7 @@ def fake_send(farm_id, relay, low, high):
 
 
 pump_guard._send_setpoint = fake_send
-pump_guard.telegram_service.send_message = lambda text: MESSAGES.append(text) or True
+pump_guard.telegram_service.send_message = lambda text, chat_ids=None: MESSAGES.append(text) or True
 pump_guard.alert_log.log_alert = lambda **kw: LOGGED.append(kw)
 
 _tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)

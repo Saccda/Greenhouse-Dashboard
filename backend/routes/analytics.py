@@ -19,6 +19,7 @@ from services import auth_service
 from services import influxdb_service as db
 from services import analytics_service as an
 from services import spray_analysis
+from services import weekly_summary
 
 router = APIRouter(
     prefix="/api/analytics",
@@ -77,8 +78,11 @@ def get_summary(
     # ── Spray effectiveness ──
     # Uses the same raw relay stream the spray-stats endpoint does, so event
     # detection stays consistent between the two pages.
-    relay_df = db.get_relay3_raw(measurement, time_range=range)
-    raw_spray = spray_analysis.analyze_spray_events(relay_df)
+    # The pump's own channel: CH2 on campus, not relay3, which campus does not
+    # have. Reading relay3 there reported "0 sprays" for a pump that ran daily.
+    spray_field = config.FARM_SPRAY_FIELD.get(farm, "relay3")
+    relay_df = db.get_relay3_raw(measurement, spray_field, time_range=range)
+    raw_spray = spray_analysis.analyze_spray_events(relay_df, spray_field)
     fogger_spec = config.FARMS.get(farm, {}).get("fogger_spec")
     spray_stats = {
         "total_sprays":           raw_spray["total_sprays"],
@@ -104,3 +108,14 @@ def get_summary(
             "water_efficiency": an.water_efficiency(spray_stats, effect),
         },
     }
+
+
+@router.get("/weekly")
+def get_weekly(
+    farm: str  = Query(default=config.DEFAULT_FARM),
+    user: dict = Depends(auth_service.require_auth),
+) -> dict:
+    """The last 7 days (today so far included) against the 7 before, plus what needs a person."""
+    auth_service.require_farm_access(user, farm)
+    _measurement(farm)
+    return weekly_summary.build(farm)

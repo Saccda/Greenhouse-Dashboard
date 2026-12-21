@@ -218,3 +218,28 @@ export interface WaterResponse {
   /** Why readings is empty, when it is. */
   reason:         string | null;
 }
+
+/** GET /api/sensors/last-spray — answered from the permanent spray log. */
+export interface LastSprayResponse {
+  farm: string;
+  /** locked: pump guard holds the pump off · alarm: hot on 2+ days since the
+   *  last spray · watch: hot on 1 day · ok · unknown: not synced / not watched */
+  status: "ok" | "watch" | "alarm" | "locked" | "unknown";
+  last_spray: {
+    start_time: string;
+    end_time: string;
+    duration_minutes: number;
+    incomplete: boolean;
+  } | null;
+  spraying_now: boolean;
+  ongoing_start: string | null;
+  /** Oldest data the log has seen; "no spray since" can only reach back to here. */
+  record_since: string | null;
+  synced_until: string | null;
+  checked_at: string | null;
+  watch_above_c: number | null;
+  watch_source: "setpoint" | "config" | null;
+  hot_days_since: number | null;
+  hottest_since: number | null;
+  locked_since: string | null;
+}

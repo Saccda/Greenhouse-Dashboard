@@ -2,7 +2,7 @@
 /api/sensors  — live readings, history, spray stats, health
 """
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pandas as pd
 from fastapi import APIRouter, Depends, Query, HTTPException
@@ -18,6 +18,7 @@ from services import auth_service
 from services.anomaly_service import PHYSICAL_BOUNDS
 from services import influxdb_service as db
 from services import spray_analysis
+from services import spray_log_service
 
 # Deny-by-default: every route on this router requires a logged-in session
 # unless explicitly overridden — a new endpoint added here is protected
@@ -116,6 +117,52 @@ def get_history(
     }
 
     return HistoryResponse(farm=farm, range=range, aggregation=agg, series=series)
+
+
+# ── GET /api/sensors/readings ─────────────────────────────────────────────
+
+_CHANNEL = re.compile(r"^(relay\d+|CH\d+)$")
+
+
+@router.get("/readings")
+def get_readings(
+    farm:       str        = Query(default=config.DEFAULT_FARM),
+    start_date: str        = Query(..., description="YYYY-MM-DD"),
+    end_date:   str        = Query(..., description="YYYY-MM-DD"),
+    before:     str | None = Query(default=None, description="ISO time; readings older than this"),
+    limit:      int        = Query(default=500, ge=1, le=2000),
+    user:       dict       = Depends(auth_service.require_auth),
+) -> dict:
+    """
+    Raw readings for the Historical table, newest first, one page at a time:
+    temperature, humidity and every relay / channel, exactly as recorded.
+    Pass the response's `next_before` back as `before` for the next page.
+    """
+    auth_service.require_farm_access(user, farm)
+    measurement = _measurement(farm)
+    for d in (start_date, end_date):
+        if not _DATE.match(d):
+            raise HTTPException(status_code=422, detail=f"Bad date '{d}'")
+    before_utc = None
+    if before:
+        try:
+            ts = datetime.fromisoformat(before)
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"Bad time '{before}'")
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=config.TIMEZONE)
+        before_utc = ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    have = config.FARM_FIELDS[farm]
+    fields = [f for f in ("temperature", "humidity") if f in have] + [f for f in have if _CHANNEL.match(f)]
+    rows, more = db.get_readings_page(measurement, fields, start_date, end_date, before_utc, limit)
+    return {
+        "farm":        farm,
+        "fields":      fields,
+        "rows":        rows,
+        "has_more":    more,
+        "next_before": rows[-1]["time"] if more and rows else None,
+    }
 
 
 # ── GET /api/sensors/extremes ─────────────────────────────────────────────
@@ -231,6 +278,26 @@ def get_spray_stats(
     )
 
     return SprayStatsResponse(farm=farm, stats=stats)
+
+
+# ── GET /api/sensors/last-spray ───────────────────────────────────────────
+
+@router.get("/last-spray")
+def get_last_spray(
+    farm: str  = Query(default=config.DEFAULT_FARM),
+    user: dict = Depends(auth_service.require_auth),
+) -> dict:
+    """
+    When this farm last sprayed, and whether the gap since is a problem.
+
+    Answered from the permanent spray log (services/spray_log_service.py), not
+    InfluxDB, so it still works after InfluxDB's 30-day retention has deleted
+    the spray itself. See spray_log_service.summary() for the status values.
+    """
+    auth_service.require_farm_access(user, farm)
+    if farm not in config.FARMS:
+        raise HTTPException(status_code=400, detail=f"Unknown farm '{farm}'")
+    return spray_log_service.summary(farm)
 
 
 # ── GET /api/sensors/health ───────────────────────────────────────────────

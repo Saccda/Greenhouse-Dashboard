@@ -189,3 +189,54 @@ export interface AnalyticsSummary {
     water_efficiency: WaterEfficiency | null;
   };
 }
+
+// ── Weekly summary (/api/analytics/weekly) ─────────────────────────────────
+
+export interface WeeklyDay {
+  date:            string;          // YYYY-MM-DD, local
+  peak_temp?:      number;
+  peak_at?:        string;          // HH:MM
+  data_from?:      string;
+  data_to?:        string;
+  data_minutes:    number;          // minutes actually covered by readings
+  hum_min?:        number;
+  hum_max?:        number;
+  sprays:          number;
+  spray_minutes:   number;
+  hot:             boolean;
+  hot_no_spray:    boolean;
+  critical_alerts: number;
+  warning_alerts:  number;
+}
+
+export interface WeeklyTotals {
+  sprays:            number;
+  spray_minutes:     number;
+  spray_days:        number;
+  water_liters:      number | null;
+  hot_days:          number;
+  hot_days_no_spray: number;
+  peak_temp:         number | null;
+  peak_date:         string | null;
+  peak_at:           string | null;
+  days_with_data:    number;
+  data_hours_avg:    number;
+  short_days:        number;
+  critical_alerts:   number;
+  warning_alerts:    number;
+}
+
+export interface WeeklySummaryResponse {
+  farm:         string;
+  start:        string;
+  end:          string;
+  today:        string;
+  hot_above_c:  number | null;
+  hot_source:   "setpoint" | "config" | null;
+  last_spray:   string | null;
+  attention:    { level: "critical" | "warning"; text: string }[];
+  this_week:    WeeklyTotals;
+  last_week:    WeeklyTotals;
+  days:         WeeklyDay[];      // newest first
+  generated_at: string;
+}

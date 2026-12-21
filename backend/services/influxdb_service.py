@@ -379,6 +379,81 @@ from(bucket: "{bucket}")
         return pd.DataFrame(columns=["time", "field", "value"])
 
 
+def get_readings_page(
+    measurement: str,
+    fields:      list[str],
+    start_date:  str,
+    end_date:    str,
+    before:      str | None = None,   # RFC3339 UTC; only readings strictly older
+    limit:       int = 500,
+) -> tuple[list[dict], bool]:
+    """
+    One page of RAW readings, newest first, each reading's fields on one row.
+
+    For the Historical "Readings & Relays" table: a relay is exactly 0 or 1 at
+    each reading, so the table can say ON or Off instead of the share of a
+    window that get_history()'s mean produces. Paged inside Flux (pivot, sort,
+    limit) so a 30-day range (~86k readings at Kampot) never leaves InfluxDB
+    whole; `before` is the oldest time of the previous page.
+
+    Returns (rows, has_more). Each row: {"time": iso, field: value, ...}.
+    """
+    bucket = config.INFLUXDB_BUCKET
+    tz = _tz_offset()
+    stop = before or f"{end_date}T23:59:59{tz}"
+    flux = f'''
+from(bucket: "{bucket}")
+  |> range(start: {start_date}T00:00:00{tz}, stop: {stop})
+  |> filter(fn: (r) => r._measurement == "{measurement}")
+  |> filter(fn: (r) => {_field_filter(fields)})
+  |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+  |> group()
+  |> sort(columns: ["_time"], desc: true)
+  |> limit(n: {limit + 1})
+'''
+    try:
+        with _client() as api:
+            tables = api.query(flux)
+    except Exception as e:
+        print(f"[InfluxDB] get_readings_page failed: {e}")
+        return [], False
+
+    rows: list[dict] = []
+    for table in tables:
+        for rec in table.records:
+            t = pd.Timestamp(rec["_time"]).tz_convert(config.TIMEZONE)
+            row = {"time": t.isoformat()}
+            for f in fields:
+                v = rec.values.get(f)
+                row[f] = float(v) if v is not None else None
+            rows.append(row)
+    return rows[:limit], len(rows) > limit
+
+
+def get_field_max_by_hour(measurement: str, field: str, start: str) -> pd.DataFrame:
+    """
+    Hourly maxima of one field, from `start` to now.
+
+    `start` is anything Flux's range() accepts: a relative duration ("-30d") or
+    an RFC3339 UTC timestamp ("2026-12-01T03:00:00Z"). Each row is stamped with
+    the START of its hour, so grouping rows by date puts an hour on the day it
+    happened. Returns [time, field, value].
+    """
+    bucket = config.INFLUXDB_BUCKET
+    flux = f'''
+from(bucket: "{bucket}")
+  |> range(start: {start})
+  |> filter(fn: (r) => r._measurement == "{measurement}")
+  |> filter(fn: (r) => r._field == "{field}")
+  |> aggregateWindow(every: 1h, fn: max, createEmpty: false, timeSrc: "_start")
+'''
+    try:
+        return _run_query(flux)
+    except Exception as e:
+        print(f"[InfluxDB] get_field_max_by_hour failed: {e}")
+        return pd.DataFrame(columns=["time", "field", "value"])
+
+
 def get_temp_at_range_start(measurement: str, window_minutes: float) -> float | None:
     """
     Return the FIRST temperature reading within the last `window_minutes` minutes.

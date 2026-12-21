@@ -14,7 +14,9 @@ a 30-minute temperature alert look like it lasted 2.5 hours.
 
 State per alert key (temperature_kampot, humidity_kep, …):
   inactive → active   : send ALERT, record start + farm's current offline gap total
-  active   → active   : send REMINDER every check cycle
+  active   → active   : send REMINDER, at most once per
+                        config.REMINDER_EVERY_MINUTES[type] (every cycle
+                        for types not listed, e.g. a pump running dry)
   active   → inactive : send RESOLVED with effective duration (wall time − offline gap)
 """
 from __future__ import annotations
@@ -28,6 +30,8 @@ from services import spray_analysis
 from services import telegram_service as telegram
 from services import alert_log_service as alert_log
 from services import pump_guard
+from services import spray_watch
+from services import spray_switch
 from services import settings_service
 
 
@@ -38,6 +42,8 @@ _active:            dict[str, datetime] = {}   # key → time first became activ
 _active_farm:       dict[str, str]      = {}   # key → farm_id (for gap bookkeeping)
 _active_type:       dict[str, str]      = {}   # key → alert_type (for maintenance-window auto-resolve)
 _alert_gap_start:   dict[str, float]    = {}   # key → farm's offline total when alert started
+_last_notified:     dict[str, datetime] = {}   # key → last alert/reminder actually sent
+_owner_told:        set[str]            = set()  # spray keys whose owner was asked to check the tank
 
 # Per-farm connectivity tracking
 _farm_offline_since: dict[str, datetime] = {}  # farm_id → when it went offline (absent = online)
@@ -189,12 +195,20 @@ def _handle(
             _active_farm[key]     = farm_id
             _active_type[key]     = alert_type
             _alert_gap_start[key] = _farm_current_gap(farm_id)
-            sent = telegram.send_message(alert_msg)
+            _last_notified[key]   = _active[key]
+            sent = telegram.send_farm(farm_id, alert_msg)
             _record(farm_id, alert_type, "alert", alert_msg, sensor_value, threshold)
             print(f"[AlertChecker] ALERT: {key} (value={sensor_value}, telegram_sent={sent})")
         else:
             effective, _ = _effective_duration(key)
-            sent = telegram.send_message(reminder_msg)
+            # Paced, and only logged when actually sent: the log used to hold
+            # a reminder row per 5-minute cycle, burying the events that matter.
+            every = config.REMINDER_EVERY_MINUTES.get(alert_type, 0)
+            last  = _last_notified.get(key, _active[key])
+            if every and (datetime.now(config.TIMEZONE) - last).total_seconds() / 60 < every:
+                return
+            _last_notified[key] = datetime.now(config.TIMEZONE)
+            sent = telegram.send_farm(farm_id, reminder_msg)
             _record(farm_id, alert_type, "reminder", reminder_msg, sensor_value, threshold)
             print(f"[AlertChecker] REMINDER: {key} ({effective:.0f} min effective, telegram_sent={sent})")
     else:
@@ -204,10 +218,31 @@ def _handle(
             _active_farm.pop(key, None)
             _active_type.pop(key, None)
             _alert_gap_start.pop(key, None)
-            sent = telegram.send_message(resolved_msg)
+            _last_notified.pop(key, None)
+            sent = telegram.send_farm(farm_id, resolved_msg)
             _record(farm_id, alert_type, "resolved", resolved_msg,
                     sensor_value, threshold, effective, gap if gap > 0 else None)
             print(f"[AlertChecker] RESOLVED: {key} ({effective:.0f} min effective, {gap:.0f} min gap, telegram_sent={sent})")
+
+
+def _ask_owner_to_check_tank(key: str, farm_id: str, alert_type: str) -> bool:
+    """
+    "Empty tank" is a guess from temperature; nobody here can see the water.
+    Ask the farm owner, who can, to go and look: once per spray episode, in
+    Khmer (farmer_weekly.tell_owner_check_tank). The caller clears the key
+    when the episode ends. Returns True when a message went out.
+    """
+    if alert_type != "empty_tank" or key in _owner_told:
+        return False
+    _owner_told.add(key)
+    try:
+        from services import farmer_weekly      # local: farmer_weekly imports pump_guard
+        sent = farmer_weekly.tell_owner_check_tank(farm_id)
+        print(f"[AlertChecker] {farm_id}: owner asked to check the tank (sent={sent})")
+        return sent
+    except Exception as exc:
+        print(f"[AlertChecker] Owner tank message failed for {farm_id}: {exc}")
+        return False
 
 
 def _force_resolve_farm(farm_id: str, reason: str) -> None:
@@ -225,7 +260,7 @@ def _force_resolve_farm(farm_id: str, reason: str) -> None:
     a detected event; the next real check cycle will send a fresh ALERT
     on its own if the condition is still true once the farm is back online.
     """
-    for kind in ("temperature", "humidity", "spray_long"):
+    for kind in ("temperature", "humidity", "spray_long", "not_spraying"):
         key = f"{kind}_{farm_id}"
         if key not in _active:
             continue
@@ -235,6 +270,7 @@ def _force_resolve_farm(farm_id: str, reason: str) -> None:
         _active_farm.pop(key, None)
         _active_type.pop(key, None)
         _alert_gap_start.pop(key, None)
+        _last_notified.pop(key, None)
         _record(
             farm_id, alert_type, "resolved",
             f"Auto-resolved: {reason} (active {effective:.0f} min before shutdown)",
@@ -307,6 +343,7 @@ def _check_farm(farm_id: str) -> None:
             _active_farm.pop(key, None)
             _active_type.pop(key, None)
             _alert_gap_start.pop(key, None)
+            _last_notified.pop(key, None)
             print(f"[AlertChecker] Maintenance window active — cleared offline state for {farm_id}")
         _force_resolve_farm(farm_id, "maintenance window")
         return  # nothing more to check while hardware is intentionally off
@@ -418,6 +455,60 @@ def _check_farm(farm_id: str) -> None:
         ),
     )
 
+    # ── Hot but not spraying ──────────────────────────────────────────────
+    # The checks below only see a pump that runs wrongly. This one sees a pump
+    # that does not run at all while it should: a stuck lockout, a setpoint
+    # that never landed, a dead relay. See services/spray_watch.py.
+    key = f"not_spraying_{farm_id}"
+    try:
+        watch = spray_watch.check_now(farm_id)
+    except Exception as exc:
+        print(f"[AlertChecker] Spray watch failed for {farm_id}: {exc}")
+        watch = None
+    if watch is not None and watch.get("above_c") is not None:
+        active_eff, _ = _effective_duration(key)
+        above_c  = watch["above_c"]
+        now_temp = watch.get("temp_now")
+        temp_txt = f"{now_temp:.1f}°C" if now_temp is not None else "unknown"
+        # Switched OFF on purpose still alerts (a forgotten OFF is the same
+        # silent failure as a forgotten lockout) but says who and how to undo it.
+        sw = spray_switch.state(farm_id) if spray_switch.supported(farm_id) else {}
+        switched_off = (
+            f"⏸ Spraying was switched OFF on the Control page"
+            + (f" by {sw['by']}" if sw.get("by") else "")
+            + ". 👉 Switch it to Auto there."
+        ) if sw.get("mode") == "off" else ""
+        _handle(
+            key          = key,
+            farm_id      = farm_id,
+            alert_type   = "not_spraying",
+            is_active    = bool(watch.get("active")),
+            sensor_value = now_temp,
+            threshold    = above_c,
+            alert_msg    = (
+                f"🚱 *HOT BUT NOT SPRAYING*\n"
+                f"Farm: {farm_name}\n"
+                f"Temperature has been above *{above_c:.1f}°C* for "
+                f"{spray_watch_minutes(farm_id)} min (now *{temp_txt}*) and the pump "
+                f"has not run once.\n"
+                f"{switched_off or '👉 Check the Control page: setpoint, lockout, relay, power'}\n"
+                f"Time: {now_str}"
+            ),
+            reminder_msg = (
+                f"🔔 *HOT BUT NOT SPRAYING — Still ({active_eff:.0f} min)*\n"
+                f"Farm: {farm_name}\n"
+                f"Now *{temp_txt}*, pump still not running\n"
+                + (f"{switched_off}\n" if switched_off else "")
+                + f"Time: {now_str}"
+            ),
+            resolved_msg = (
+                f"✅ *SPRAYING / COOLED — Resolved*\n"
+                f"Farm: {farm_name}\n"
+                f"The pump ran or the greenhouse cooled (after {active_eff:.0f} min)\n"
+                f"Time: {now_str}"
+            ),
+        )
+
     # ── Spray pump / empty tank ───────────────────────────────────────────
     try:
         relay3_df   = db.get_relay3_raw(measurement, time_range="-60m")
@@ -458,6 +549,9 @@ def _check_farm(farm_id: str) -> None:
             tank_line  = "Temperature comparison unavailable"
             alert_type = "long_spray"
 
+        # A long run while spraying is ON by hand is expected; say so, so the
+        # alert reads as "check the tank" rather than "something is broken".
+        hand = spray_switch.hand_note(farm_id)
         _handle(
             key          = key,
             farm_id      = farm_id,
@@ -470,7 +564,8 @@ def _check_farm(farm_id: str) -> None:
                 f"Farm: {farm_name}\n"
                 f"Pump running: *{dur:.1f} min*  ┃  Max: {config.MAX_SPRAY_MINUTES:.0f} min\n"
                 f"{tank_line}\n"
-                f"👉 Check water tank and relay\n"
+                + (f"{hand}\n" if hand else "")
+                + f"👉 Check water tank and relay\n"
                 f"Time: {now_str}"
             ),
             reminder_msg = (
@@ -504,7 +599,11 @@ def _check_farm(farm_id: str) -> None:
         except Exception as exc:
             # A failure here must never stop the remaining farms being checked.
             print(f"[AlertChecker] Pump guard failed for {farm_id}: {exc}")
+
+        # After the guard, so the owner's message can say if the pump is locked.
+        _ask_owner_to_check_tank(key, farm_id, alert_type)
     else:
+        _owner_told.discard(key)
         _handle(
             key=key, farm_id=farm_id, alert_type="long_spray",
             is_active=False, sensor_value=None, threshold=config.MAX_SPRAY_MINUTES,
@@ -538,6 +637,10 @@ def _check_farm(farm_id: str) -> None:
         print(f"[AlertChecker] Pump guard auto-release failed for {farm_id}: {exc}")
 
 
+def spray_watch_minutes(farm_id: str) -> int:
+    return int((config.SPRAY_WATCH.get(farm_id) or {}).get("minutes", 30))
+
+
 # ── Entry point ───────────────────────────────────────────────────────────
 
 def run_all_checks() -> None:
@@ -548,3 +651,10 @@ def run_all_checks() -> None:
             _check_farm(farm_id)
         except Exception as exc:
             print(f"[AlertChecker] Unhandled error for {farm_id}: {exc}")
+        # Outside _check_farm on purpose: that returns early during the
+        # maintenance window and when the farm is offline, and a locked-out
+        # pump is worth a morning reminder in both cases.
+        try:
+            pump_guard.remind_if_due(farm_id)
+        except Exception as exc:
+            print(f"[AlertChecker] Lockout reminder failed for {farm_id}: {exc}")

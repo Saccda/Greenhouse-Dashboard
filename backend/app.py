@@ -16,6 +16,7 @@ Endpoints:
   GET  /api/sensors/latest?farm=kampot
   GET  /api/sensors/history?farm=kampot&range=-24h&agg=15m
   GET  /api/sensors/spray-stats?farm=kampot
+  GET  /api/sensors/last-spray?farm=kampot   (from the permanent spray log)
   POST /api/campus/relay-command      (owner/developer — direct MQTT channel toggle)
   GET  /api/analytics/summary?farm=kampot&range=-7d
   GET  /api/notifications/status
@@ -25,6 +26,10 @@ Endpoints:
   GET  /api/notifications/log
   GET  /api/notifications/log/export
   GET  /api/notifications/log/summary
+  GET  /api/notifications/log/severity-counts
+  GET  /api/notifications/digest-preview?farm=kampot  (builds, never sends)
+  GET  /api/notifications/farmer-weekly-preview?farm=kampot  (Khmer, never sends)
+  GET  /api/analytics/weekly?farm=kampot
   GET  /docs   (Swagger UI — local dev only, FLASK_ENV=development)
 
 Run:
@@ -59,6 +64,9 @@ from schemas              import HealthResponse
 from services             import influxdb_service as db
 from services             import alert_checker
 from services             import alert_log_service as alert_log
+from services             import spray_log_service
+from services             import daily_digest
+from services             import farmer_weekly
 
 # ── Background scheduler ──────────────────────────────────────────────────
 
@@ -71,10 +79,51 @@ _scheduler.add_job(
     replace_existing=True,
 )
 
+# Copies finished sprays from InfluxDB into SQLite, where they outlive the
+# 30-day retention. Reads InfluxDB, writes local SQLite, sends nothing — so it
+# runs from startup (the first run backfills 30 days) and on every interval.
+_scheduler.add_job(
+    spray_log_service.sync_all,
+    trigger="interval",
+    minutes=5,
+    id="spray_log_sync",
+    next_run_time=datetime.now(config.TIMEZONE),
+    # The "now" above is stamped at import, and startup takes longer than
+    # APScheduler's default 1 s grace, which silently skipped the first run.
+    misfire_grace_time=300,
+    coalesce=True,
+    replace_existing=True,
+)
+
+if config.DAILY_DIGEST_ENABLED:
+    _scheduler.add_job(
+        daily_digest.send_daily_digest,
+        trigger="cron",
+        hour=config.DAILY_DIGEST_HOUR,
+        minute=0,
+        id="daily_digest",
+        replace_existing=True,
+    )
+
+# Monday morning, the week before, in Khmer, to farm owners only. Does nothing
+# for a farm without an owner chat configured.
+if config.FARMER_WEEKLY_ENABLED:
+    _scheduler.add_job(
+        farmer_weekly.send_farmer_weekly,
+        trigger="cron",
+        day_of_week="mon",
+        hour=config.FARMER_WEEKLY_HOUR,
+        minute=0,
+        id="farmer_weekly",
+        misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     alert_log.init_db()
+    spray_log_service.init_db()
     _scheduler.start()
     print(
         f"[Scheduler] Alert checker started — "
