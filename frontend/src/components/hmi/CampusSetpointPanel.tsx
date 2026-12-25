@@ -20,6 +20,7 @@ import { format } from "date-fns";
 
 import { swrFetcher, API_BASE } from "@/lib/api";
 import { useAuth } from "@/hooks/useAuth";
+import SpraySwitch, { type SwitchState } from "@/components/hmi/SpraySwitch";
 
 type StoredZones = Record<string, { low: number; high: number; updated_at: string }>;
 
@@ -128,6 +129,14 @@ export default function CampusSetpointPanel({ canWrite, className }: Props) {
   }, [awaitingSince, disagrees]);
 
   const { values: known, anyUnknown } = knownValues(stored, reported);
+
+  // The spray buttons drive CH2's band (zone 2). While they hold it On or Off,
+  // CH2's Set is locked so a value typed here cannot quietly undo them; the
+  // other channels stay editable, and every send carries CH2's held band.
+  const { data: spray } = useSWR<SwitchState>(
+    `/api/spray-switch?farm=campus`, swrFetcher, { refreshInterval: 15_000 },
+  );
+  const ch2Held = !!spray && spray.mode !== "auto" && !!spray.normal;
   // Until both answers are in, the values filling the rest of a send are guesses.
   const ready = stored !== undefined && (reported !== undefined || reportedError !== undefined);
 
@@ -180,6 +189,11 @@ export default function CampusSetpointPanel({ canWrite, className }: Props) {
           Auto Setpoints
         </p>
       </div>
+
+      {/* One-click spraying On / Off / Auto, the same buttons as Kampot and
+          Kep. They drive CH2's band, so stopping or forcing the spray no
+          longer means typing CH2's values out and back in. */}
+      <SpraySwitch farm="campus" canWrite={canWrite} />
 
       {/* What the hardware says it is running. Shown whether or not it agrees,
           because "the controller confirms these values" is worth as much as
@@ -234,6 +248,14 @@ export default function CampusSetpointPanel({ canWrite, className }: Props) {
           <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
             {zone.label} — {zone.param === "temp" ? "Temperature" : "Humidity"}
           </p>
+          {zone.index === 2 && ch2Held && (
+            <p className="text-xs leading-snug text-[color:var(--warn-ink)] bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+              Spraying is switched <strong>{spray?.mode === "on" ? "On" : "Off"}</strong> by hand, so CH2
+              is held at {spray?.band?.low}–{spray?.band?.high} °C. Press <strong>Auto</strong> above to
+              spray by the setpoint again ({spray?.normal?.low}–{spray?.normal?.high} °C), then change
+              CH2 here if needed.
+            </p>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {([
@@ -254,7 +276,8 @@ export default function CampusSetpointPanel({ canWrite, className }: Props) {
               const edited = drafts[key] !== undefined && value !== known[key];
               const fieldStatus = status?.key === key ? status.state : null;
               const label = `CH${zone.index} ${name}`;
-              const canSet = canWrite && ready && !sending && !problem;
+              const held = ch2Held && zone.index === 2;
+              const canSet = canWrite && ready && !sending && !problem && !held;
               const set = () => { if (canSet) handleSet(key, value, label, zone.unit); };
 
               return (
@@ -272,7 +295,7 @@ export default function CampusSetpointPanel({ canWrite, className }: Props) {
                         type="number" inputMode="decimal"
                         min={zone.min} max={zone.max} step={zone.step}
                         value={text}
-                        readOnly={!canWrite}
+                        readOnly={!canWrite || held}
                         onChange={(e) => setDrafts((d) => ({ ...d, [key]: e.target.value }))}
                         onKeyDown={(e) => { if (e.key === "Enter") set(); }}
                         className={clsx(

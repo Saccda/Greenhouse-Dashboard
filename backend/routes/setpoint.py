@@ -76,7 +76,7 @@ async def send_setpoint(body: SetpointRequest, user: dict = Depends(auth_service
 
 
 class SpraySwitchRequest(BaseModel):
-    farm: str = Field(..., description="Farm ID: 'kampot' or 'kep'")
+    farm: str = Field(..., description="Farm ID: 'kampot', 'kep' or 'campus'")
     mode: str = Field(..., pattern="^(on|off|auto)$",
                       description="'on' = spray now, 'off' = never spray, 'auto' = spray by the setpoint")
 

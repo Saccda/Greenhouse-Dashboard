@@ -3,10 +3,11 @@ Dry-run pump protection — stop a spray pump that is running with no water.
 
 A pump running dry destroys itself. There is no water carrying heat away from
 the seals and impeller, and the damage is cumulative and permanent. The alert
-checker already recognises the condition: the pump has run past
-MAX_SPRAY_MINUTES *and* the temperature has not fallen, which together mean it
-is moving no water. Until now the only response was a Telegram message, which
-helps exactly as much as somebody is holding their phone.
+checker already recognises the condition: the pump has run past its limit
+(config.max_spray_minutes) *and* the temperature has not fallen *and* the
+humidity has not risen, which together mean it is moving no water. Until now
+the only response was a Telegram message, which helps exactly as much as
+somebody is holding their phone.
 
 This acts.
 
@@ -153,13 +154,18 @@ def _send_setpoint(farm_id: str, relay: int, low: float, high: float) -> None:
 
 
 def consider(farm_id: str, alert_type: str, active_minutes: float,
-             temp: float | None) -> None:
+             temp: float | None, ran_minutes: float | None = None) -> None:
     """
     Decide whether to lock the pump out, and do it.
 
     Called from the alert checker on every cycle while a spray alert is active.
     Safe to call repeatedly: it is a no-op once latched.
+
+    active_minutes is how long the alert has been active (what the grace
+    period is measured against); ran_minutes is how long the pump itself has
+    been running, for the messages. Without it the messages use active_minutes.
     """
+    ran = active_minutes if ran_minutes is None else ran_minutes
     cfg = config.DRY_RUN_PROTECTION.get(farm_id)
     if not cfg or not cfg.get("enabled"):
         return
@@ -205,7 +211,7 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
         telegram_service.send_farm(farm_id,
             f"\U0001F6D1 *PUMP PROTECTION FAILED*\n"
             f"Farm: {_farm_name(farm_id)}\n"
-            f"The pump has been running dry for *{active_minutes:.0f} min* and the "
+            f"The pump has been running dry for *{ran:.0f} min* and the "
             f"automatic stop could not be sent.\n"
             f"Reason: {exc}\n"
             f"\U0001F449 *Stop the pump by hand.*\n"
@@ -223,7 +229,7 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
         "locked_at":        when.isoformat(),
         "relay":            relay,
         "reason":           "empty_tank",
-        "ran_minutes":      round(active_minutes, 1),
+        "ran_minutes":      round(ran, 1),
         "temp_at_lock":     temp,
         "lockout_low":      cfg["lockout_low"],
         "lockout_high":     cfg["lockout_high"],
@@ -258,8 +264,8 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
     telegram_service.send_farm(farm_id,
         f"\U0001F512 *PUMP STOPPED AUTOMATICALLY*\n"
         f"Farm: {_farm_name(farm_id)}\n"
-        f"The pump ran *{active_minutes:.0f} min* with no cooling, which means an "
-        f"empty tank. It has been locked out to stop it running dry.\n"
+        f"The pump ran *{ran:.0f} min* with no cooling and no humidity rise, which "
+        f"means an empty tank. It has been locked out to stop it running dry.\n"
         f"Spray setpoint raised to *{cfg['lockout_low']}–{cfg['lockout_high']} °C* "
         f"(was {prev_txt}).\n"
         f"{tail}\n"
@@ -267,13 +273,13 @@ def consider(farm_id: str, alert_type: str, active_minutes: float,
     )
     alert_log.log_alert(
         farm_id=farm_id, alert_type="pump_lockout", event="alert",
-        sensor_value=active_minutes, threshold=grace,
-        duration_min=active_minutes,
-        message=(f"Pump locked out automatically after {active_minutes:.0f} min "
+        sensor_value=ran, threshold=grace,
+        duration_min=ran,
+        message=(f"Pump locked out automatically after {ran:.0f} min "
                  f"running dry (strike {rec['strikes'] + 1}); relay {relay} setpoint "
                  f"raised to {cfg['lockout_low']}–{cfg['lockout_high']}"),
     )
-    print(f"[PumpGuard] {farm_id}: pump locked out after {active_minutes:.0f} min "
+    print(f"[PumpGuard] {farm_id}: pump locked out after {ran:.0f} min "
           f"dry running (strike {rec['strikes'] + 1}, "
           f"auto-release {'armed' if may_auto_release else 'OFF'})")
 

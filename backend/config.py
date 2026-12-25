@@ -213,6 +213,32 @@ ALERT_CHECK_INTERVAL_MINUTES = int(os.getenv("ALERT_CHECK_INTERVAL",   "5"))
 ALERT_COOLDOWN_MINUTES       = int(os.getenv("ALERT_COOLDOWN_MINUTES", "30"))
 MAX_SPRAY_MINUTES            = float(os.getenv("MAX_SPRAY_MINUTES",    "5.0"))
 MIN_TEMP_DROP_AFTER_SPRAY    = float(os.getenv("MIN_TEMP_DROP",        "1.0"))  # °C expected drop
+# Humidity rise (%RH points) that also counts as "water is coming out". Misting
+# raises humidity faster than it lowers temperature, so a pump that has not yet
+# cooled the greenhouse but has raised its humidity is moving water. The tank is
+# called empty only when NEITHER happened: no cooling AND no humidity rise.
+MIN_HUM_RISE_AFTER_SPRAY     = float(os.getenv("MIN_HUM_RISE",         "2.0"))
+
+# A shorter spray limit for farms whose pump is protected. Kampot's spray band
+# is narrow (about 0.1 °C), so a working pump switches itself off as soon as
+# the greenhouse cools a little; still running after 1 minute with no cooling
+# and no humidity rise means it is moving no water. Kep and PP Campus keep
+# MAX_SPRAY_MINUTES: campus sprays normally run 10+ minutes, and a 2-minute
+# limit there would alert on almost every spray.
+MAX_SPRAY_MINUTES_BY_FARM: dict[str, float] = {
+    "kampot": float(os.getenv("MAX_SPRAY_MINUTES_KAMPOT", "1.0")),
+}
+
+
+def max_spray_minutes(farm_id: str) -> float:
+    """How long the pump may run before the spray check looks for an empty tank."""
+    return MAX_SPRAY_MINUTES_BY_FARM.get(farm_id, MAX_SPRAY_MINUTES)
+
+
+# Farms whose pump is protected (DRY_RUN_PROTECTION enabled) have their spray
+# check run this often instead of every ALERT_CHECK_INTERVAL_MINUTES, so a dry
+# pump is stopped within about limit + 1 minute rather than limit + 5.
+SPRAY_CHECK_INTERVAL_MINUTES = int(os.getenv("SPRAY_CHECK_INTERVAL",  "1"))
 
 # ---------------------------------------------------------------------------
 # Dry-run pump protection
@@ -249,8 +275,9 @@ MIN_TEMP_DROP_AFTER_SPRAY    = float(os.getenv("MIN_TEMP_DROP",        "1.0"))  
 # and it is ZERO on purpose. Nobody watches Telegram or the dashboard minute by
 # minute on a working farm, so waiting bought five more minutes of dry running
 # and no human response. The guard acts on the first cycle that sees the
-# condition. The real floor on reaction time is MAX_SPRAY_MINUTES (5) plus one
-# ALERT_CHECK_INTERVAL_MINUTES (5), so the pump runs 5-10 min, not 10-15.
+# condition. The real floor on reaction time is the farm's spray limit
+# (max_spray_minutes: 1 at Kampot) plus one SPRAY_CHECK_INTERVAL_MINUTES (1), so
+# a dry pump runs about 1.5-2.5 min (Kampot reports every 30 s).
 DRY_RUN_PROTECTION: dict[str, dict] = {
     "kampot": {
         "enabled":       os.getenv("DRY_RUN_PROTECT_KAMPOT", "true").lower() == "true",
@@ -408,6 +435,11 @@ DAILY_DIGEST_HOUR    = int(os.getenv("DAILY_DIGEST_HOUR", "7"))           # loca
 #   TELEGRAM_CHAT_KAMPOT=-100123...   (a group for Kampot only)
 # and everything about Kampot (alerts, lockouts, daily summary) goes there
 # instead. A farm without its own chat keeps using TELEGRAM_CHAT_ID.
+#
+# One group with Topics works too: write the chat as GROUP_ID:TOPIC_ID, e.g.
+#   TELEGRAM_CHAT_KAMPOT=-1001234567890:5
+# and Kampot's messages go into topic 5 of that group. The topic ID is the
+# middle number of any message link in that topic (t.me/c/1234567890/5/12).
 # ---------------------------------------------------------------------------
 FARM_TEAM_CHAT_IDS: dict[str, list[str]] = {
     farm: [c.strip() for c in os.getenv(f"TELEGRAM_CHAT_{farm.upper()}", "").split(",") if c.strip()]

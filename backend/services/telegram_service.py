@@ -34,6 +34,19 @@ def _chat_ids() -> list[str]:
     return [cid.strip() for cid in raw.split(",") if cid.strip()]
 
 
+def _target(chat: str) -> dict:
+    """
+    "CHAT_ID" or "CHAT_ID:TOPIC_ID" -> the sendMessage fields for it. The topic
+    form posts into one topic of a group with Topics turned on, so each farm
+    can have its own topic inside a single group (config.FARM_TEAM_CHAT_IDS).
+    """
+    chat_id, _, topic = chat.strip().partition(":")
+    out: dict = {"chat_id": chat_id.strip()}
+    if topic.strip():
+        out["message_thread_id"] = int(topic)
+    return out
+
+
 def send_message(text: str, chat_ids: list[str] | None = None) -> bool:
     """
     Send a Markdown-formatted message to all configured chat IDs.
@@ -55,15 +68,9 @@ def send_message(text: str, chat_ids: list[str] | None = None) -> bool:
 
     for chat_id in chat_ids:
         try:
-            resp = requests.post(
-                _API.format(token=token),
-                json={
-                    "chat_id":    chat_id,
-                    "text":       text,
-                    "parse_mode": "Markdown",
-                },
-                timeout=10,
-            )
+            # Inside the try: a mistyped topic in .env fails this chat only.
+            payload = {"text": text, "parse_mode": "Markdown", **_target(chat_id)}
+            resp = requests.post(_API.format(token=token), json=payload, timeout=10)
             if not resp.ok:
                 print(f"[Telegram] Send to {chat_id} failed: {resp.status_code} — {resp.text[:200]}")
                 all_ok = False

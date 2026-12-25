@@ -14,6 +14,8 @@ Covers:
   7. per-farm team chats
   8. farmer_weekly.build()      — the owner's Khmer Monday message
   9. owner asked to check the tank as soon as it is suspected
+ 10-11. spray On/Off/Auto buttons (Kampot, Kep, campus)
+ 12. Kampot dry-run check: 1 min, no cooling AND no humidity rise
 
 Telegram is stubbed and every file/DB is redirected to a temporary path.
 Exits non-zero on any failure, so it can gate a deploy.
@@ -395,7 +397,7 @@ try:
 except ValueError:
     refused = True
 check("…and OFF refuses too, so the pump can never be switched off with no way back", refused)
-check("campus has no switch (it has direct channel buttons)", not spray_switch.supported("campus"))
+check("every farm has the switch, campus included", all(spray_switch.supported(f) for f in ("kampot", "kep", "campus")))
 
 # The switch and Setpoint Programming share R3's band, so they cannot disagree.
 spray_switch._write({})
@@ -410,14 +412,128 @@ check("…and AUTO still knows the normal band to go back to",
       st["normal"] == {"low": 35.76, "high": 35.86})
 spray_switch.set_mode("kampot", "auto", "dara")
 check("AUTO from there restores the normal band", SENT[-1] == ("kampot", 3, 35.76, 35.86))
-setpoint_service.save("kampot", 3, 22.0, 22.5)                # forced on the old way, by hand
-spray_switch.remember_normal("kampot", 22.0, 22.5)
+setpoint_service.save("kampot", 3, 20.5, 21.0)                # forced on the old way, by hand
+spray_switch.remember_normal("kampot", 20.5, 21.0)
 st = spray_switch.state("kampot")
 check("a low band typed by hand reads as ON, and is not taken as the normal band",
       st["mode"] == "on" and st["normal"] == {"low": 35.76, "high": 35.86})
 check("the lockout band counts as OFF too (never measured against or restored)",
       spray_switch.is_off({"low": 40.5, "high": 41.0}) and not spray_switch.is_manual({"low": 35.76, "high": 35.86}))
 pump_guard._send_setpoint = real_send_sp
+
+# ── 11. Spray buttons on PP Campus (zone 2 of the six-value publish) ────────
+print("\n11. Spray switch on PP Campus")
+import json as _json
+from services import mqtt_publish_service
+PUBLISHED: list[dict] = []
+real_publish = mqtt_publish_service.publish
+mqtt_publish_service.publish = lambda topic, payload, timeout=5.0: PUBLISHED.append(dict(payload))
+spray_switch._CAMPUS_REPORTED = os.path.join(_tmpdir, "campus_reported.json")
+spray_switch._write({})
+setpoint_service._write({})
+
+try:
+    spray_switch.set_mode("campus", "off", "dara")
+    refused = False
+except ValueError:
+    refused = True
+check("nothing known about campus yet → refuses (would publish guessed values)", refused and not PUBLISHED)
+
+for zone, (lo, hi) in {1: (23.0, 24.5), 2: (25.0, 26.0), 3: (40.0, 60.0)}.items():
+    setpoint_service.save("campus", zone, lo, hi)
+st = spray_switch.state("campus")
+check("campus reads AUTO from CH2's band, unprotected, channel CH2",
+      st["mode"] == "auto" and st["normal"] == {"low": 25.0, "high": 26.0}
+      and st["protected"] is False and st["channel"] == "CH2")
+check("Kampot is the protected one", spray_switch.protected("kampot") and not spray_switch.protected("kep"))
+
+# The controller reports a newer zone 1 than the dashboard last sent.
+with open(spray_switch._CAMPUS_REPORTED, "w") as f:
+    _json.dump({"relay_setpoints": {"reported_at": datetime.now(TZ).isoformat(), "values": {
+        "temp_low1": 22.0, "temp_high1": 23.5, "temp_low2": 25.0, "temp_high2": 26.0,
+        "hum_low3": 40.0, "hum_high3": 60.0}}}, f)
+st = spray_switch.set_mode("campus", "off", "dara")
+p = PUBLISHED[-1]
+check("OFF publishes all six, CH2 out of reach",
+      (p["temp_low2"], p["temp_high2"]) == spray_switch.OFF_BAND and len(p) == 6)
+check("…and the other five are what the controller runs (its newer report), untouched",
+      (p["temp_low1"], p["temp_high1"], p["hum_low3"], p["hum_high3"]) == (22.0, 23.5, 40.0, 60.0))
+check("campus now reads OFF", st["mode"] == "off")
+st = spray_switch.set_mode("campus", "on", "dara")
+check("ON publishes CH2 below any temperature",
+      (PUBLISHED[-1]["temp_low2"], PUBLISHED[-1]["temp_high2"]) == spray_switch.ON_BAND and st["mode"] == "on")
+spray_switch.campus_values_sent(PUBLISHED[-1])            # Auto Setpoints echo of the ON band
+check("an ON band sent from Auto Setpoints is not taken as the normal band",
+      spray_switch.state("campus")["normal"] == {"low": 25.0, "high": 26.0})
+st = spray_switch.set_mode("campus", "auto", "dara")
+check("AUTO restores CH2's normal band",
+      (PUBLISHED[-1]["temp_low2"], PUBLISHED[-1]["temp_high2"]) == (25.0, 26.0) and st["mode"] == "auto")
+mqtt_publish_service.publish = real_publish
+
+# ── 12. Empty tank = no cooling AND no humidity rise, after 1 min at Kampot ──
+print("\n12. Kampot dry-run check: 1 min, temperature and humidity")
+from services import influxdb_service as _db
+
+check("Kampot's limit is 1 min; Kep and campus keep the shared limit",
+      config.max_spray_minutes("kampot") == 1.0
+      and config.max_spray_minutes("kep") == config.MAX_SPRAY_MINUTES
+      and config.max_spray_minutes("campus") == config.MAX_SPRAY_MINUTES)
+check("only the protected farm gets the 1-minute check",
+      alert_checker.fast_spray_farms() == (["kampot"] if config.DRY_RUN_PROTECTION["kampot"]["enabled"] else []))
+
+v = alert_checker._water_verdict
+check("no cooling, no humidity rise -> empty tank", v(35.9, 36.0, 60.0, 60.5)[0] == "empty_tank")
+check("humidity rose 2+ points -> water is coming out", v(35.9, 36.0, 60.0, 62.5)[0] == "long_spray")
+check("cooled 1 C -> water is coming out", v(36.0, 34.9, 60.0, 60.0)[0] == "long_spray")
+check("no humidity reading -> temperature alone decides", v(35.9, 36.0, None, None)[0] == "empty_tank")
+check("no temperature comparison -> never empty tank", v(None, 36.0, 60.0, 60.0)[0] == "long_spray")
+check("zero rows (sensor dropout) are not compared", v(0.0, 36.0, 60.0, 60.0)[0] == "long_spray")
+
+CALLS = []
+_real = (_db.get_relay3_raw, _db.get_values_at, pump_guard.consider, pump_guard.verify,
+         pump_guard.maybe_auto_release, alert_checker._ask_owner_to_check_tank)
+pump_guard.consider = lambda *a, **k: CALLS.append((a, k))
+pump_guard.verify = lambda *a, **k: None
+pump_guard.maybe_auto_release = lambda *a, **k: None
+alert_checker._ask_owner_to_check_tank = lambda *a, **k: False
+_db.get_values_at = lambda m, f, at: {"temperature": 35.9, "humidity": 60.0}
+
+
+def pump_on_for(minutes):
+    now = pd.Timestamp.now(tz=TZ)
+    times = [now - pd.Timedelta(seconds=30 * i) for i in range(20, -1, -1)]
+    start = now - pd.Timedelta(minutes=minutes)
+    return pd.DataFrame({"time": times, "field": "relay3",
+                         "value": [1.0 if t >= start else 0.0 for t in times]})
+
+
+def spray_check(minutes, temp, hum):
+    CALLS.clear()
+    alert_checker._active.clear()
+    _db.get_relay3_raw = lambda *a, **k: pump_on_for(minutes)
+    alert_checker._check_spray("kampot", "PepperFarmData", "Kampot Farm", "now", temp, hum)
+    return CALLS[0] if CALLS else None
+
+
+check("0.5 min of spraying: not yet judged", spray_check(0.5, 36.0, 60.0) is None)
+c = spray_check(3.0, 36.0, 60.5)
+check("3 min, no cooling, no humidity rise: guard told empty tank, with the pump's run time",
+      c is not None and c[0][1] == "empty_tank" and 2.5 <= c[1]["ran_minutes"] <= 3.0)
+c = spray_check(3.0, 36.0, 63.0)
+check("3 min, humidity up 3 points: not an empty tank", c is not None and c[0][1] == "long_spray")
+msg = MESSAGES[-1][0]
+check("the alert shows the 1 min limit and the humidity", "Max: 1 min" in msg and "Humidity" in msg)
+
+(_db.get_relay3_raw, _db.get_values_at, pump_guard.consider, pump_guard.verify,
+ pump_guard.maybe_auto_release, alert_checker._ask_owner_to_check_tank) = _real
+alert_checker._active.clear()
+
+# ── 13. One group, one topic per farm ───────────────────────────────────────
+print("\n13. Telegram topics")
+from services.telegram_service import _target
+check("GROUP:TOPIC posts into that topic",
+      _target("-1001234567890:5") == {"chat_id": "-1001234567890", "message_thread_id": 5})
+check("a plain chat ID still works", _target("644817923") == {"chat_id": "644817923"})
 
 print("\nALL PASS" if ok else "\nSOMETHING FAILED")
 sys.exit(0 if ok else 1)

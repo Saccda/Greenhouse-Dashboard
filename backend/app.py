@@ -79,6 +79,20 @@ _scheduler.add_job(
     replace_existing=True,
 )
 
+# The spray check alone, every minute, for farms whose pump is protected
+# (Kampot): a dry pump should be stopped about 1.5-2.5 min after it starts, not
+# wait for the 5-minute check above. The two never run at the same time.
+if alert_checker.fast_spray_farms():
+    _scheduler.add_job(
+        alert_checker.run_spray_checks,
+        trigger="interval",
+        minutes=config.SPRAY_CHECK_INTERVAL_MINUTES,
+        id="spray_checker",
+        coalesce=True,
+        max_instances=1,
+        replace_existing=True,
+    )
+
 # Copies finished sprays from InfluxDB into SQLite, where they outlive the
 # 30-day retention. Reads InfluxDB, writes local SQLite, sends nothing — so it
 # runs from startup (the first run backfills 30 days) and on every interval.

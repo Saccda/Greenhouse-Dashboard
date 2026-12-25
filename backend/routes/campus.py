@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
 import config
-from services import auth_service, mqtt_publish_service, setpoint_service
+from services import auth_service, mqtt_publish_service, setpoint_service, spray_switch
 
 FARM_ID = "campus"
 
@@ -107,6 +107,8 @@ def send_campus_setpoint(
     setpoint_service.save(FARM_ID, 1, body.temp_low1, body.temp_high1)
     setpoint_service.save(FARM_ID, 2, body.temp_low2, body.temp_high2)
     setpoint_service.save(FARM_ID, 3, body.hum_low3,  body.hum_high3)
+    # Keep the spray buttons' "normal" CH2 band in step with what was set here.
+    spray_switch.campus_values_sent(payload)
 
     return payload
 

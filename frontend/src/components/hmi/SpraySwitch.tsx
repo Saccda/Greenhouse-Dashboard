@@ -28,6 +28,12 @@ export interface SwitchState {
   locked: boolean;
   band:   { low: number; high: number } | null;
   normal: { low: number; high: number } | null;
+  /** Whether the dry-run guard watches this pump (Kampot only today). */
+  protected: boolean;
+  /** Minutes the pump may run with no sign of water before protection stops it. */
+  guard_minutes: number;
+  /** Where the spray band lives: "R3" (Kampot, Kep) or "CH2" (campus). */
+  channel: "R3" | "CH2";
   by:     string | null;
   at:     string | null;
 }
@@ -77,7 +83,8 @@ export default function SpraySwitch({ farm, canWrite }: { farm: string; canWrite
         throw new Error(body?.detail ?? `Failed (${res.status})`);
       }
       await mutate(await res.json(), { revalidate: false });
-      mutateGlobal(`/api/setpoint?farm=${farm}`);
+      // Whichever setpoint panel is on screen re-reads what was just sent.
+      mutateGlobal(farm === "campus" ? "/api/campus/setpoint" : `/api/setpoint?farm=${farm}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not reach the controller");
     } finally {
@@ -92,7 +99,7 @@ export default function SpraySwitch({ farm, canWrite }: { farm: string; canWrite
 
   const status = !data ? "…"
     : data.locked ? "Locked out: the tank ran dry. Release the lockout above first."
-      : !data.normal ? "Send R3's normal setpoint once below, then these buttons work."
+      : !data.normal ? `Send ${data.channel}'s normal setpoint once below, then these buttons work.`
         : data.mode === "on"
           ? `Spraying now, whatever the temperature, until you press Off or Auto${who}.`
           : data.mode === "off"
@@ -149,12 +156,18 @@ export default function SpraySwitch({ farm, canWrite }: { farm: string; canWrite
       )}>
         {status}
       </p>
-      {data?.mode === "on" && !data.locked && (
+      {data?.mode === "on" && !data.locked && (data.protected ? (
         <p className="mt-1 text-[11px] leading-snug text-slate-500">
-          Pump protection still watches it: if it runs 5 min without cooling the greenhouse 1 °C,
-          it is treated as an empty tank and stopped.
+          Pump protection still watches it: if after {data.guard_minutes} min the greenhouse has not
+          cooled and its humidity has not risen, it is treated as an empty tank and stopped.
         </p>
-      )}
+      ) : (
+        // Kep and campus have no dry-run guard: say so, plainly.
+        <p className="mt-1 text-[11px] leading-snug text-[color:var(--warn-ink)]">
+          This farm has no pump protection: nothing stops the pump if the tank runs dry.
+          Press Off or Auto when you are done.
+        </p>
+      ))}
       {error && <p className="mt-1 text-[11px] text-[color:var(--danger-ink)]">{error}</p>}
     </div>
   );

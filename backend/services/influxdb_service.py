@@ -477,6 +477,33 @@ from(bucket: "{bucket}")
     return None
 
 
+def get_values_at(measurement: str, fields: list[str], at_iso: str) -> dict[str, float]:
+    """
+    The last reading of each field at or just before `at_iso` (an ISO time,
+    e.g. a spray's start_time), looking back at most 10 minutes. Used as the
+    "before" values when asking whether a spray cooled the greenhouse or raised
+    its humidity. Fields with no reading in that window are left out.
+    """
+    at = pd.Timestamp(at_iso)
+    if at.tzinfo is None:
+        at = at.tz_localize(config.TIMEZONE)
+    start = (at - pd.Timedelta(minutes=10)).isoformat()
+    stop  = (at + pd.Timedelta(seconds=1)).isoformat()
+    flux = f'''
+from(bucket: "{config.INFLUXDB_BUCKET}")
+  |> range(start: time(v: "{start}"), stop: time(v: "{stop}"))
+  |> filter(fn: (r) => r._measurement == "{measurement}")
+  |> filter(fn: (r) => {_field_filter(fields)})
+  |> last()
+'''
+    try:
+        df = _run_query(flux)
+        return {str(r["field"]): float(r["value"]) for _, r in df.iterrows()}
+    except Exception as e:
+        print(f"[InfluxDB] get_values_at failed: {e}")
+        return {}
+
+
 def get_alerts(latest: dict, temp_warn: float, hum_warn: float) -> list[dict]:
     """
     Derive alert list from the latest readings dict.

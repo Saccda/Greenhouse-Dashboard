@@ -33,8 +33,39 @@ def get_history() -> dict:
 
 
 @router.post("/test")
-def send_test(_user: dict = Depends(auth_service.require_write_access)) -> dict:
-    """Send a test Telegram message to verify the integration."""
+def send_test(
+    farm:   str | None = None,
+    target: str = "team",
+    _user:  dict = Depends(auth_service.require_write_access),
+) -> dict:
+    """
+    Send a test Telegram message to verify the integration.
+
+    No farm: the shared team chat (TELEGRAM_CHAT_ID), as before.
+    farm=kampot: that farm's team chat (TELEGRAM_CHAT_KAMPOT, or the shared one
+    if it is not set). farm=kampot&target=owner: the owner chat
+    (TELEGRAM_OWNER_CHAT_KAMPOT), in Khmer. Lets each chat id be checked as it
+    is added, instead of waiting for a real alert.
+    """
+    if farm is not None:
+        if farm not in config.FARMS:
+            raise HTTPException(status_code=400, detail=f"Unknown farm '{farm}'")
+        name = config.FARMS[farm].get("display_name", farm)
+        if target == "owner":
+            owners = config.FARM_OWNER_CHAT_IDS.get(farm) or []
+            if not owners:
+                return {"success": False,
+                        "detail": f"No owner chat set. Add TELEGRAM_OWNER_CHAT_{farm.upper()} to backend/.env and restart."}
+            ok = telegram.send_message(
+                f"✅ *{farmer_weekly.farm_name(farm)}*\nសារសាកល្បង៖ ប្រព័ន្ធអាចផ្ញើសារមកលោកអ្នកបានហើយ។",
+                chat_ids=owners)
+            return {"success": ok, "detail": f"Sent to {len(owners)} owner chat(s)" if ok
+                    else "Failed: has the owner pressed Start in the bot? Is the chat id right?"}
+        own = bool(config.FARM_TEAM_CHAT_IDS.get(farm))
+        ok = telegram.send_farm(farm, f"✅ *Test — {name} team chat*\nAlerts for {name} will arrive here.")
+        where = f"TELEGRAM_CHAT_{farm.upper()}" if own else "the shared team chat (no farm chat set)"
+        return {"success": ok, "detail": f"Sent to {where}" if ok else "Failed — is the bot in that group?"}
+
     if not telegram.is_configured():
         return {
             "success": False,

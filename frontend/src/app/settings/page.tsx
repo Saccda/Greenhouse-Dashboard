@@ -24,7 +24,10 @@ interface NotifStatus {
   hum_warn_threshold:        number;
   max_spray_minutes:         number;
   min_temp_drop_after_spray: number;
-  active_alerts:             Record<string, { since: string; minutes: number }>;
+  max_spray_minutes_by_farm?:    Record<string, number>;
+  spray_check_interval_minutes?: number;
+  min_hum_rise_after_spray?:     number;
+  active_alerts:            Record<string, { since: string; minutes: number }>;
 }
 
 interface ManagedUser {
@@ -144,6 +147,68 @@ function InfoRow({ label, value, mono = false, isLink = false }: {
       ) : (
         <span className={clsx("text-sm text-slate-300", mono && "font-mono-num")}>{value}</span>
       )}
+    </div>
+  );
+}
+
+/**
+ * One test per farm chat: the farm's team chat (TELEGRAM_CHAT_<FARM>, or the
+ * shared chat when unset) and its owner chat (TELEGRAM_OWNER_CHAT_<FARM>, in
+ * Khmer). So each chat id can be checked the moment it is added.
+ */
+function FarmChatTests({ farms, canWrite }: { farms: Farm[]; canWrite: boolean }) {
+  const [result, setResult] = useState<Record<string, { ok: boolean; text: string } | "sending">>({});
+
+  const test = async (farm: string, target: "team" | "owner") => {
+    const k = `${farm}:${target}`;
+    setResult((r) => ({ ...r, [k]: "sending" }));
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/notifications/test?farm=${farm}&target=${target}`,
+        { method: "POST", credentials: "include" },
+      );
+      const j = await res.json();
+      setResult((r) => ({ ...r, [k]: { ok: !!j.success, text: j.detail ?? (j.success ? "Sent" : "Failed") } }));
+    } catch {
+      setResult((r) => ({ ...r, [k]: { ok: false, text: "Could not reach the backend" } }));
+    }
+  };
+
+  return (
+    <div className="mt-4 pt-3 border-t border-surface-border">
+      <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400 mb-2">Test each farm&apos;s chats</p>
+      <div className="space-y-2">
+        {farms.map((f) => (
+          <div key={f.id} className="text-[12px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="w-28 shrink-0 text-slate-300">{f.display_name}</span>
+              {(["team", "owner"] as const).map((t) => {
+                const r = result[`${f.id}:${t}`];
+                return (
+                  <button
+                    key={t}
+                    type="button"
+                    disabled={!canWrite || r === "sending"}
+                    onClick={() => test(f.id, t)}
+                    className="px-2.5 py-1 rounded-md border border-surface-border text-slate-300 hover:border-brand-green/40 hover:text-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {r === "sending" ? "Sending…" : t === "team" ? "Team chat" : "Owner (Khmer)"}
+                  </button>
+                );
+              })}
+            </div>
+            {(["team", "owner"] as const).map((t) => {
+              const r = result[`${f.id}:${t}`];
+              return r && r !== "sending" ? (
+                <p key={t} className={clsx("mt-1 ml-[7.5rem] text-[11px]",
+                  r.ok ? "text-brand-green" : "text-[color:var(--warn-ink)]")}>
+                  {t === "team" ? "Team" : "Owner"}: {r.text}
+                </p>
+              ) : null;
+            })}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -485,7 +550,15 @@ export default function SettingsPage() {
                 <InfoRow label="Check interval"        value={`${notif.check_interval_minutes} min`}    mono />
                 <InfoRow label="Offline alert after"   value={`${notif.offline_alert_minutes} min`}     mono />
                 <InfoRow label="Max spray duration"    value={`${notif.max_spray_minutes} min`}         mono />
+                {Object.entries(notif.max_spray_minutes_by_farm ?? {}).map(([farm, min]) => (
+                  <InfoRow key={farm}
+                    label={`Max spray, ${farms.find((f) => f.id === farm)?.display_name ?? farm}`}
+                    value={`${min} min, checked every ${notif.spray_check_interval_minutes ?? 1} min`} mono />
+                ))}
                 <InfoRow label="Min temp drop (spray)" value={`${notif.min_temp_drop_after_spray} °C`}  mono />
+                {notif.min_hum_rise_after_spray != null && (
+                  <InfoRow label="…or humidity rise"   value={`${notif.min_hum_rise_after_spray} %`}     mono />
+                )}
               </>
             )}
 
@@ -505,6 +578,10 @@ export default function SettingsPage() {
 
             {notif && Object.keys(notif.active_alerts).length === 0 && (
               <p className="text-[11px] text-slate-600 mt-3">No active alerts — all conditions normal.</p>
+            )}
+
+            {notif?.telegram_configured && farms.length > 0 && (
+              <FarmChatTests farms={farms} canWrite={canWrite} />
             )}
 
             <div className="flex items-center gap-3 mt-auto pt-4">
