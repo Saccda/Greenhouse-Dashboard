@@ -24,22 +24,59 @@ import { deriveConnectionStatus } from "@/lib/connection";
 
 // ── Sub-components ────────────────────────────────────────────────────────────
 
+/** Two decimals, like the setpoints: 35.76, not 35.759999. */
+const round2 = (v: number) => Math.round(v * 100) / 100;
+
 function ThresholdInput({
-  label, value, unit, min, max, step = 0.5, color, onChange,
+  label, value, unit, min, max, step = 0.01, color, onChange,
 }: {
   label: string; value: number; unit: string;
   min: number; max: number; step?: number;
   color: string; onChange: (v: number) => void;
 }) {
+  // What is in the box while typing. Kept apart from `value` so a half-typed
+  // "3" or an empty box is allowed on the way to "35.50"; only a number
+  // inside the range is passed on, and leaving the box tidies it to two decimals.
+  const [draft, setDraft] = useState(value.toFixed(2));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => { if (!focused) setDraft(value.toFixed(2)); }, [value, focused]);
+
+  const typed = Number(draft);
+  const outOfRange = draft.trim() === "" || !Number.isFinite(typed) || typed < min || typed > max;
+
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
         <label className="text-xs text-slate-400">{label}</label>
-        <span className={clsx("text-sm font-bold font-mono-num", color)}>{value}{unit}</span>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="number" inputMode="decimal" min={min} max={max} step={step}
+            value={draft}
+            aria-label={label}
+            onFocus={() => setFocused(true)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              const v = Number(e.target.value);
+              if (e.target.value.trim() !== "" && Number.isFinite(v) && v >= min && v <= max) {
+                onChange(round2(v));
+              }
+            }}
+            onBlur={() => { setFocused(false); setDraft(value.toFixed(2)); }}
+            className={clsx(
+              "w-20 text-sm font-bold font-mono-num text-right px-2 py-1.5 rounded-lg focus:outline-none border bg-surface-hover",
+              color,
+              focused && outOfRange ? "border-[color:var(--danger-ink)]" : "border-surface-border",
+            )}
+          />
+          <span className="text-xs font-mono-num text-slate-400">{unit}</span>
+        </div>
       </div>
+      {focused && outOfRange && (
+        <p className="text-[11px] text-[color:var(--danger-ink)]">Enter a value from {min} to {max}{unit}</p>
+      )}
       <input
         type="range" min={min} max={max} step={step} value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
+        onChange={(e) => onChange(round2(Number(e.target.value)))}
         className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-brand-green bg-surface-bright"
       />
       <div className="flex justify-between text-[10px] text-slate-600">
@@ -192,12 +229,12 @@ export default function ControlPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-8">
             <ThresholdInput
               label="Temperature warning trigger"
-              value={tempWarn} unit="°C" min={20} max={50} step={0.5}
+              value={tempWarn} unit="°C" min={20} max={50}
               color="text-orange-800" onChange={setTempWarn}
             />
             <ThresholdInput
               label="Humidity warning trigger"
-              value={humWarn} unit="%" min={30} max={100} step={1}
+              value={humWarn} unit="%" min={30} max={100}
               color="text-blue-800" onChange={setHumWarn}
             />
           </div>
