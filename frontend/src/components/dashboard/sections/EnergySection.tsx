@@ -88,7 +88,9 @@ export default function EnergySection({
       title="Energy consumption"
       subtitle={
         buckets.length
-          ? `${total >= 1000 ? `${(total / 1000).toFixed(2)} kWh` : `${total.toFixed(0)} Wh`} over ${buckets.length} hour${buckets.length === 1 ? "" : "s"} · volts × amps, no power factor`
+          // "Total:" first, so the number reads as the total at a glance;
+          // the measuring note after it.
+          ? `Total: ${total >= 1000 ? `${(total / 1000).toFixed(2)} kWh` : `${total.toFixed(0)} Wh (${(total / 1000).toFixed(2)} kWh)`} in the last ${buckets.length} hour${buckets.length === 1 ? "" : "s"} · volts × amps, no power factor`
           : "Waiting for voltage and current readings"
       }
       href="/dashboard/energy"

@@ -535,5 +535,16 @@ check("GROUP:TOPIC posts into that topic",
       _target("-1001234567890:5") == {"chat_id": "-1001234567890", "message_thread_id": 5})
 check("a plain chat ID still works", _target("644817923") == {"chat_id": "644817923"})
 
+from services import telegram_service as _tg
+_saved = (config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID, dict(config.FARM_TEAM_CHAT_IDS))
+config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID = "token", ""
+config.FARM_TEAM_CHAT_IDS.update({"kampot": ["-100123:5"], "kep": [], "campus": []})
+check("token + farm topics, no shared chat: configured (Settings must not say Not configured)",
+      _tg.is_configured() and not _tg.has_shared_chat())
+config.FARM_TEAM_CHAT_IDS.update({"kampot": []})
+check("token alone: not configured", not _tg.is_configured())
+config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID = _saved[0], _saved[1]
+config.FARM_TEAM_CHAT_IDS.clear(); config.FARM_TEAM_CHAT_IDS.update(_saved[2])
+
 print("\nALL PASS" if ok else "\nSOMETHING FAILED")
 sys.exit(0 if ok else 1)

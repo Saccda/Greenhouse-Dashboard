@@ -71,6 +71,12 @@ def send_test(
             "success": False,
             "detail":  "Telegram not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in backend/.env",
         }
+    if not telegram.has_shared_chat():
+        return {
+            "success": False,
+            "detail":  "No shared chat (TELEGRAM_CHAT_ID) is set, so there is nowhere to send this. "
+                       "Use the Team chat buttons to test each farm's topic.",
+        }
 
     now = datetime.now(config.TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
     msg = (

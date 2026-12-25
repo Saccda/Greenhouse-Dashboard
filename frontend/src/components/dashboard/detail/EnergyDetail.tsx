@@ -125,7 +125,7 @@ export default function EnergyDetail({
     <div className="space-y-4">
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KPICard
-          title="Energy used" icon={Zap}
+          title="Total energy used" icon={Zap}
           value={total > 0 ? fmtEnergy(total).split(" ")[0] : "—"}
           unit={total > 0 ? fmtEnergy(total).split(" ")[1] : undefined}
           isLoading={isLoading && !history}

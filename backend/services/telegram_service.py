@@ -20,7 +20,17 @@ _API = "https://api.telegram.org/bot{token}/sendMessage"
 
 
 def is_configured() -> bool:
-    return bool(config.TELEGRAM_BOT_TOKEN and config.TELEGRAM_CHAT_ID)
+    """
+    A bot token and somewhere to send: the shared TELEGRAM_CHAT_ID, or at least
+    one farm's own chat (TELEGRAM_CHAT_<FARM>). A setup with one topic per farm
+    needs no shared chat, and must not read as "Not configured".
+    """
+    return bool(config.TELEGRAM_BOT_TOKEN and (
+        config.TELEGRAM_CHAT_ID or any(config.FARM_TEAM_CHAT_IDS.values())))
+
+
+def has_shared_chat() -> bool:
+    return bool(config.TELEGRAM_BOT_TOKEN and _chat_ids())
 
 
 def _chat_ids() -> list[str]:
@@ -56,8 +66,8 @@ def send_message(text: str, chat_ids: list[str] | None = None) -> bool:
     (a farm owner). None means the team chat from TELEGRAM_CHAT_ID.
     """
     if chat_ids is None:
-        if not is_configured():
-            print("[Telegram] Not configured — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
+        if not has_shared_chat():
+            print("[Telegram] No shared chat — set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
             return False
         chat_ids = _chat_ids()
     elif not config.TELEGRAM_BOT_TOKEN or not chat_ids:
